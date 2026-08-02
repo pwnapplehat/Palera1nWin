@@ -30,17 +30,25 @@ public sealed record PongoCompatibilityResult(PongoCompatibilityLevel Level, str
 /// Checks whether a given palera1n release's expected PongoOS build matches the
 /// PongoOS actually embedded in our bundled openra1n.exe.
 ///
-/// Background (verified empirically 2026-07-17 against all 16 palera1n releases
-/// published between 2023-03 and 2026-05, by extracting each release's own
-/// embedded PongoOS version string):
+/// Background (verified empirically 2026-07-17 against the then-published 16
+/// palera1n releases from 2023-03 to 2026-05, and re-verified 2026-08-02 for
+/// v2.4 + v3.0.0-beta.1 by extracting each release's own embedded PongoOS
+/// version string):
 ///
 ///     PongoOS 2.6.1  -&gt;  v2.0.0-beta.4 .. v2.0.0-beta.7      (2023-03 to 2023-05)
 ///     PongoOS 2.6.2  -&gt;  v2.0.0-beta.8 .. v2.0.1             (2023-10 to 2024-08)
 ///     PongoOS 2.6.3  -&gt;  v2.0.2 onward (v2.1-beta.*, v2.2,
-///                        v2.2.1, v2.3, ...)                  (2024-09+)
+///                        v2.2.1, v2.3, v2.4, v3.0.0-beta.1)  (2024-09+)
 ///
 /// Our bundled openra1n.exe embeds PongoOS 2.6.3, so every release from v2.0.2
-/// onward is confirmed compatible. There is no per-release-tag Pongo.bin published
+/// onward is confirmed compatible. The pre-download badge map is no longer
+/// frozen solely in the binary: the app fetches
+/// <c>compatibility/pongo-eras.txt</c> from the Palera1nWin repo (with disk
+/// cache + learn-on-download), so new palera1n tags can be labeled without an
+/// app release. <see cref="CheckBinary"/> remains the definitive check once a
+/// release is downloaded.
+///
+/// There is no per-release-tag Pongo.bin published
 /// upstream — palera1n's own build fetches Pongo from a single, non-versioned CDN
 /// URL (https://cdn.nickchan.lol/palera1n/artifacts/kpf/iOS15/Pongo.bin), the same
 /// URL across every tag we checked (confirmed via `git show &lt;tag&gt;:src/Makefile`
@@ -54,33 +62,11 @@ public sealed record PongoCompatibilityResult(PongoCompatibilityLevel Level, str
 public static class PongoCompatibility
 {
     /// <summary>
-    /// Empirically-tested tag -&gt; embedded PongoOS "major.minor.patch" map.
-    /// Lets the Versions tab show a compatibility badge immediately, without
-    /// downloading, for every release tested as of 2026-07-17. Tags not in this
-    /// map (e.g. any future release) fall back to "Unknown" until downloaded,
-    /// at which point <see cref="ExtractEmbeddedPongoVersion"/> determines the
-    /// real answer from the actual binary.
+    /// Built-in fallback map (same as <see cref="PongoEraMap.BuiltIn"/>).
+    /// Runtime badge lookups use <see cref="PongoEraMap.Active"/> via
+    /// <see cref="CheckTag"/> — prefer updating the repo .txt for new tags.
     /// </summary>
-    public static readonly IReadOnlyDictionary<string, string> KnownEras =
-        new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
-        {
-            ["v2.0.0-beta.4"] = "2.6.1",
-            ["v2.0.0-beta.5"] = "2.6.1",
-            ["v2.0.0-beta.6.2"] = "2.6.1",
-            ["v2.0.0-beta.7"] = "2.6.1",
-            ["v2.0.0-beta.8"] = "2.6.2",
-            ["v2.0.0-beta.9"] = "2.6.2",
-            ["v2.0.0-beta.9.1"] = "2.6.2",
-            ["v2.0.0-beta.9.2"] = "2.6.2",
-            ["v2.0"] = "2.6.2",
-            ["v2.0.1"] = "2.6.2",
-            ["v2.0.2"] = "2.6.3",
-            ["v2.1-beta.1"] = "2.6.3",
-            ["v2.1-beta.2"] = "2.6.3",
-            ["v2.2"] = "2.6.3",
-            ["v2.2.1"] = "2.6.3",
-            ["v2.3"] = "2.6.3",
-        };
+    public static IReadOnlyDictionary<string, string> KnownEras => PongoEraMap.BuiltIn;
 
     /// <summary>
     /// Scans raw binary bytes (an openra1n or palera1n executable, stripped or
@@ -173,13 +159,13 @@ public static class PongoCompatibility
 
     /// <summary>
     /// Best-effort, non-throwing compatibility check for a release tag, using
-    /// only the static <see cref="KnownEras"/> map (no I/O). Returns Unknown for
-    /// tags we have not tested — callers should re-check with the downloaded
-    /// binary via <see cref="CheckBinary"/> once available.
+    /// the live <see cref="PongoEraMap.Active"/> map (built-in + remote .txt +
+    /// learned). Returns Unknown for tags not yet mapped — callers should
+    /// re-check with the downloaded binary via <see cref="CheckBinary"/>.
     /// </summary>
     public static PongoCompatibilityResult CheckTag(string tag, string? bundledOpenRa1nPongoVersion)
     {
-        if (bundledOpenRa1nPongoVersion is null || !KnownEras.TryGetValue(tag, out var era))
+        if (bundledOpenRa1nPongoVersion is null || !PongoEraMap.TryGet(tag, out var era))
         {
             return new PongoCompatibilityResult(PongoCompatibilityLevel.Unknown, null, bundledOpenRa1nPongoVersion);
         }

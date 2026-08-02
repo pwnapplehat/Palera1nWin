@@ -14,7 +14,9 @@ Production-grade **Windows GUI** for [palera1n](https://github.com/palera1n/pale
 - Driver assist for `05AC:1227` / `1281` / `4141` (auto when possible, Zadig fallback)
 - **Fix Windows Drivers** — one-click restore of default Apple drivers after jailbreak (removes libusbK/WinUSB so iTunes/Apple Devices can see the phone again)
 - **UsbDk uninstall** — one-click removal of the conflicting UsbDk filter driver
-- Fetch / select palera1n versions from GitHub Releases
+- Fetch / select palera1n versions from GitHub Releases (including prereleases such as **v3.0.0-beta**)
+- **Pongo compatibility badges** — live map from [`compatibility/pongo-eras.txt`](compatibility/pongo-eras.txt) (fetched on Refresh, cached locally) + binary scan after Download; new palera1n tags usually need only a `.txt` push, not an app rebuild
+- **v3 packaging/CLI support** — unpacks `palera1n-linux-*.tar.gz`, forces `--cli`, remaps debug (`-d`), and uses a manual DFU prompt (v3 removed `-D`)
 - Settings: rootless/rootful, safe mode, verbose boot (`-V`), toolchain root, WSL distro
 - **Portable** — settings, logs, and runtime files live next to the exe (no `AppData` pollution)
 - Logs + Setup doctor checks (WSL, usbipd, toolchain, UsbDk conflict detection, WSL runtime)
@@ -91,7 +93,7 @@ The release zip is self-contained: the `Palera1nWin.exe` and a `toolchain\` fold
 └─────────────┘     └──────────────┘     └─────────────────────────────────┘
 ```
 
-1. **DFU helper** — `palera1n -D` in WSL guides the device into DFU mode (you do the button presses).
+1. **DFU helper** — on palera1n **v2.x**, `palera1n -D` in WSL guides the device into DFU (you do the button presses). On **v3.x**, `-D` was removed — the app shows a manual DFU prompt and polls the host instead.
 2. **libusbK** — the app silently installs the `libusbK` driver on the DFU device (via `wdi-simple.exe`, bundled). No manual Zadig needed.
 3. **openra1n** — Windows-native `openra1n.exe` runs the checkm8 exploit and uploads PongoOS. A background watchdog keeps `libusbK` active.
 4. **usbipd bridge** — the PongoOS device is attached to WSL via `usbipd-win`.
@@ -160,11 +162,21 @@ The `native\` folder (`wdi-simple.exe`, `zadig.exe`) is copied to the output aut
 To build a **release zip** (exe + bundled toolchain), publish to a clean folder then stage the toolchain:
 
 ```powershell
-dotnet publish src\Palera1nWin.App -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -o publish-v100
-# Stage the runtime toolchain (openra1n, scripts, palera1n-linux binary, provision scripts)
-# into publish-v100\toolchain\ — see the bundle script in tools\.
-Compress-Archive -Path publish-v100\* -DestinationPath Palera1nWin-win-x64.zip -Force
+.\tools\bundle-release.ps1 -PublishOutput publish-v110 -ZipName Palera1nWin-win-x64.zip
 ```
+
+Or the long form:
+
+```powershell
+dotnet publish src\Palera1nWin.App -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -o publish-v110
+# Stage the runtime toolchain (openra1n, scripts, palera1n-linux binary, provision scripts)
+# into publish-v110\toolchain\ — see tools\bundle-release.ps1.
+Compress-Archive -Path publish-v110\* -DestinationPath Palera1nWin-win-x64.zip -Force
+```
+
+### Pongo compatibility map
+
+Pre-download “Pongo OK / unverified” badges are driven by [`compatibility/pongo-eras.txt`](compatibility/pongo-eras.txt) on `master`. When a new palera1n tag ships with the same PongoOS era as our bundled openra1n, add one line (`vX.Y.Z=2.6.3`) and push — no app rebuild required. An app release is still needed if openra1n’s embedded Pongo changes or palera1n’s CLI/packaging breaks the hybrid flow.
 
 ### Architecture
 
@@ -184,6 +196,9 @@ Compress-Archive -Path publish-v100\* -DestinationPath Palera1nWin-win-x64.zip -
 | `LibusbKWatchdog.cs` | Background driver watchdog (re-applies `libusbK` if Windows flips it) |
 | `UsbipdService.cs` | `usbipd` list/bind/attach/detach/unbind, Apple device release |
 | `OpenRa1nService.cs` | `openra1n.exe` execution, PongoOS detection, stuck/hang detection |
+| `GitHubReleasesClient.cs` | palera1n GitHub Releases API, download, `.tar.gz` unpack |
+| `PongoEraMap` / `PongoEraMapService` | Live Pongo era map (`compatibility/pongo-eras.txt`) + learn-on-download |
+| `Palera1nCliCompat.cs` | v2 vs v3 CLI flag remaps (`--cli`, `-d`, DFU helper capability) |
 | `Elevation.cs` | UAC elevation for admin-only commands |
 
 ---

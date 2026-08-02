@@ -71,17 +71,31 @@ public sealed class WslProvisionService
         CancellationToken cancellationToken = default)
     {
         var result = await _wsl.RunRootCommandAsync(
-            "test -x /opt/palera1n/palera1n && /opt/palera1n/palera1n --version 2>&1 | grep -m1 -Eo 'palera1n[ -][0-9][^ ]*' || true",
+            "test -x /opt/palera1n/palera1n && /opt/palera1n/palera1n --version 2>&1 || true",
             distro,
             cancellationToken).ConfigureAwait(false);
 
-        var line = result.StandardOutput
+        var lines = result.StandardOutput
             .Replace("\0", "", StringComparison.Ordinal)
             .Split('\n', '\r')
-            .Select(l => l.Trim())
-            .FirstOrDefault(l => l.StartsWith("palera1n", StringComparison.OrdinalIgnoreCase));
+            .Select(l => l.Trim().TrimStart('#').Trim())
+            .Where(l => l.Length > 0)
+            .ToList();
 
-        return string.IsNullOrWhiteSpace(line) ? null : line;
+        // V2 style: "palera1n: v2.4" / "palera1n 2.4-..." (often prefixed with '#' in banners)
+        var classic = lines.FirstOrDefault(l =>
+            l.StartsWith("palera1n", StringComparison.OrdinalIgnoreCase) &&
+            l.IndexOfAny(['0', '1', '2', '3', '4', '5', '6', '7', '8', '9']) >= 0);
+        if (!string.IsNullOrWhiteSpace(classic))
+        {
+            return classic;
+        }
+
+        // V3 style: "Palera1n beta 3.0.0 [USB: ...]"
+        var v3 = lines.FirstOrDefault(l =>
+            l.StartsWith("Palera1n", StringComparison.OrdinalIgnoreCase) &&
+            l.IndexOfAny(['0', '1', '2', '3', '4', '5', '6', '7', '8', '9']) >= 0);
+        return string.IsNullOrWhiteSpace(v3) ? null : v3;
     }
 
     /// <summary>
@@ -119,11 +133,12 @@ public sealed class WslProvisionService
 
         // Copy the binary off the /mnt share (install applies 0755 to the copy),
         // symlink it onto PATH, then echo the resulting version for confirmation.
+        // V2 prints "palera1n 2.x..."; V3 prints "Palera1n beta 3.0.0 [...]".
         var bash =
             "set -e; install -d /opt/palera1n; " +
             $"install -m755 '{wslBinEsc}' /opt/palera1n/palera1n; " +
             "ln -sfn /opt/palera1n/palera1n /usr/local/bin/palera1n; " +
-            "/opt/palera1n/palera1n --version 2>&1 | grep -m1 -Eo 'palera1n[ -][0-9][^ ]*' || true";
+            "/opt/palera1n/palera1n --version 2>&1 | grep -m1 -Ei 'palera1n.*[0-9]' || true";
 
         var args = new List<string>
         {

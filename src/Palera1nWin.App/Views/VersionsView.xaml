@@ -61,6 +61,9 @@
                                  FontSize="10.5" FontWeight="SemiBold"
                                  Foreground="{StaticResource Brush.TextTertiary}"/>
                     </Border>
+                    <TextBlock Text="{Binding CliNote}" Style="{StaticResource Text.Caption}"
+                               Margin="0,4,0,0" Foreground="{StaticResource Brush.TextTertiary}"
+                               Visibility="{Binding HasCliNote, Converter={StaticResource BoolToVis}}"/>
                   </StackPanel>
                   <TextBlock Grid.Column="1" Text="&#xE73E;" FontFamily="{StaticResource Font.Icons}"
                              FontSize="18" VerticalAlignment="Center" Margin="12,0,0,0"

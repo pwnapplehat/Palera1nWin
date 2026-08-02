@@ -15,17 +15,27 @@ public sealed class ReleaseItemViewModel : ObservableObject
     public required string PublishedText { get; init; }
     public required string AssetName { get; init; }
     public required long AssetSize { get; init; }
+    public bool IsPrerelease { get; init; }
 
     public string SizeText => AssetSize > 0
         ? $"{AssetSize / (1024.0 * 1024.0):F1} MB"
         : "Unknown size";
 
+    public string CliNote => Palera1nCliCompat.FromTag(TagName) switch
+    {
+        Palera1nCliGeneration.V3 =>
+            "v3 CLI rewrite: install works; DFU uses a manual prompt (no -D helper).",
+        _ => string.Empty,
+    };
+
+    public bool HasCliNote => !string.IsNullOrEmpty(CliNote);
+
     private PongoCompatibilityResult _pongo = new(PongoCompatibilityLevel.Unknown, null, null);
 
     /// <summary>
-    /// Pongo/PongoOS compatibility with the bundled openra1n. Set from the static,
-    /// pre-tested tag map when the list is refreshed, and refined to a definitive
-    /// answer (from the real binary) once this release is downloaded.
+    /// Pongo/PongoOS compatibility with the bundled openra1n. Set from the live
+    /// era map (repo .txt + cache + learned) when the list is refreshed, and
+    /// refined from the real binary once this release is downloaded.
     /// </summary>
     public PongoCompatibilityResult Pongo
     {
@@ -58,6 +68,7 @@ public sealed class VersionsViewModel : ObservableObject, IDisposable
     private readonly LogService _logService;
     private readonly Action<string> _setStatus;
     private readonly GitHubReleasesClient _releasesClient = new();
+    private readonly PongoEraMapService _pongoEraMap = new();
     private readonly WslProvisionService _wslProvisionService;
     private readonly string? _bundledPongoVersion;
     private ReleaseItemViewModel? _selectedRelease;
@@ -84,8 +95,10 @@ public sealed class VersionsViewModel : ObservableObject, IDisposable
 
         BundledVersionNote = _bundledPongoVersion is not null
             ? $"The bundled openra1n embeds PongoOS {_bundledPongoVersion}. Selecting a release and clicking Download " +
-              "installs that palera1n version into WSL (/opt/palera1n/palera1n). Releases whose own PongoOS build " +
-              "differs are flagged below — the device-side Pongo upload always uses openra1n's fixed image."
+              "installs that palera1n version into WSL (/opt/palera1n/palera1n). Pongo badges come from a live map " +
+              "(compatibility/pongo-eras.txt on GitHub, cached locally) plus a scan of the downloaded binary — " +
+              "new palera1n tags usually need only a .txt update, not an app rebuild. " +
+              "v3.x Linux assets are .tar.gz and are unpacked automatically."
             : "The bundled toolchain ships with palera1n v2.3. Selecting a release and clicking "
               + "Download installs that version into WSL (/opt/palera1n/palera1n) so the jailbreak uses it.";
     }
@@ -142,19 +155,29 @@ public sealed class VersionsViewModel : ObservableObject, IDisposable
 
         try
         {
+            await _pongoEraMap.RefreshAsync(forceRemote: true).ConfigureAwait(true);
+            _logService.Append("versions", $"Pongo era map source: {_pongoEraMap.LastSource}");
+
             var releases = await _releasesClient.GetReleasesAsync(forceRefresh: true).ConfigureAwait(true);
             Releases.Clear();
 
             foreach (var release in releases.OrderByDescending(r => r.PublishedAt))
             {
                 var asset = release.PreferredLinuxBinary;
+                var display = string.IsNullOrWhiteSpace(release.Name) ? release.TagName : release.Name;
+                if (release.Prerelease && display.IndexOf("beta", StringComparison.OrdinalIgnoreCase) < 0)
+                {
+                    display += " (prerelease)";
+                }
+
                 Releases.Add(new ReleaseItemViewModel
                 {
                     TagName = release.TagName,
-                    DisplayName = string.IsNullOrWhiteSpace(release.Name) ? release.TagName : release.Name,
+                    DisplayName = display,
                     PublishedText = release.PublishedAt.ToString("yyyy-MM-dd"),
                     AssetName = asset?.Name ?? "(no linux binary)",
                     AssetSize = asset?.Size ?? 0,
+                    IsPrerelease = release.Prerelease,
                     Pongo = PongoCompatibility.CheckTag(release.TagName, _bundledPongoVersion),
                 });
             }
@@ -190,7 +213,9 @@ public sealed class VersionsViewModel : ObservableObject, IDisposable
         }
 
         IsBusy = true;
-        var destination = Path.Combine(AppSettings.RuntimeDirectory, SelectedRelease.AssetName);
+        // Always materialize a bare ELF at this stable path (Setup / provision look here).
+        // Archive assets (v3 .tar.gz) are unpacked inside DownloadReleaseBinaryAsync.
+        var destination = Path.Combine(AppSettings.RuntimeDirectory, "palera1n-linux-x86_64");
         DownloadStatus = $"Downloading {SelectedRelease.TagName}...";
         _setStatus($"Downloading {SelectedRelease.TagName}...");
 
@@ -219,6 +244,13 @@ public sealed class VersionsViewModel : ObservableObject, IDisposable
             // is what makes newly-released, not-yet-mapped versions self-classify).
             var pongoCheck = PongoCompatibility.CheckBinary(destination, _bundledPongoVersion);
             SelectedRelease.Pongo = pongoCheck;
+            if (pongoCheck.DetectedVersion is not null)
+            {
+                // Persist so this machine (and the next Refresh) shows the right badge
+                // even before compatibility/pongo-eras.txt is updated on GitHub.
+                _pongoEraMap.LearnFromBinary(SelectedRelease.TagName, pongoCheck.DetectedVersion);
+            }
+
             if (pongoCheck.Level == PongoCompatibilityLevel.Incompatible)
             {
                 _logService.Append("versions", $"Pongo compatibility warning: {pongoCheck.Summary}", isError: true);
@@ -284,5 +316,6 @@ public sealed class VersionsViewModel : ObservableObject, IDisposable
     public void Dispose()
     {
         _releasesClient.Dispose();
+        _pongoEraMap.Dispose();
     }
 }

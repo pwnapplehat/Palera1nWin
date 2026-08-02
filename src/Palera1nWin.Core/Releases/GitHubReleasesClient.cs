@@ -1,3 +1,5 @@
+using System.Formats.Tar;
+using System.IO.Compression;
 using System.Net.Http.Headers;
 using System.Text.Json;
 using System.Text.Json.Serialization;
@@ -33,13 +35,38 @@ public sealed class Palera1nRelease
     [JsonPropertyName("body")]
     public string Body { get; set; } = string.Empty;
 
+    [JsonPropertyName("prerelease")]
+    public bool Prerelease { get; set; }
+
     [JsonPropertyName("assets")]
     public List<Palera1nReleaseAsset> Assets { get; set; } = new();
 
-    public Palera1nReleaseAsset? PreferredLinuxBinary =>
-        Assets.FirstOrDefault(a => a.Name.Contains("palera1n-linux-x86_64", StringComparison.OrdinalIgnoreCase)) ??
-        Assets.FirstOrDefault(a => a.Name.Contains("palera1n", StringComparison.OrdinalIgnoreCase) &&
-                                   a.Name.Contains("linux", StringComparison.OrdinalIgnoreCase));
+    /// <summary>
+    /// Preferred Linux x86_64 payload for WSL. Prefers a bare binary when both a
+    /// bare file and a <c>.tar.gz</c> exist (v2.x style). Falls back to the
+    /// archive (v3.x packaging) — callers must unpack via
+    /// <see cref="GitHubReleasesClient.DownloadReleaseBinaryAsync"/>.
+    /// </summary>
+    public Palera1nReleaseAsset? PreferredLinuxBinary
+    {
+        get
+        {
+            var linux64 = Assets
+                .Where(a => a.Name.Contains("palera1n-linux-x86_64", StringComparison.OrdinalIgnoreCase))
+                .ToList();
+
+            return linux64.FirstOrDefault(a => !IsArchiveAssetName(a.Name))
+                ?? linux64.FirstOrDefault()
+                ?? Assets.FirstOrDefault(a =>
+                    a.Name.Contains("palera1n", StringComparison.OrdinalIgnoreCase) &&
+                    a.Name.Contains("linux", StringComparison.OrdinalIgnoreCase));
+        }
+    }
+
+    public static bool IsArchiveAssetName(string name) =>
+        name.EndsWith(".tar.gz", StringComparison.OrdinalIgnoreCase) ||
+        name.EndsWith(".tgz", StringComparison.OrdinalIgnoreCase) ||
+        name.EndsWith(".zip", StringComparison.OrdinalIgnoreCase);
 }
 
 public sealed class GitHubReleasesClient : IDisposable
@@ -130,6 +157,11 @@ public sealed class GitHubReleasesClient : IDisposable
 
         Directory.CreateDirectory(Path.GetDirectoryName(destinationPath) ?? AppSettings.RuntimeDirectory);
 
+        var downloadToArchive = Palera1nRelease.IsArchiveAssetName(asset.Name);
+        var downloadPath = downloadToArchive
+            ? Path.Combine(Path.GetTempPath(), "Palera1nWin-" + Guid.NewGuid().ToString("N") + ".tar.gz")
+            : destinationPath;
+
         progress?.Report(new ProgressEventArgs("download", $"Downloading {asset.Name}...", 0));
 
         try
@@ -142,32 +174,186 @@ public sealed class GitHubReleasesClient : IDisposable
             response.EnsureSuccessStatusCode();
 
             var total = response.Content.Headers.ContentLength ?? asset.Size;
-            await using var input = await response.Content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
-            await using var output = File.Create(destinationPath);
-
-            var buffer = new byte[81920];
-            long readTotal = 0;
-            int read;
-            while ((read = await input.ReadAsync(buffer.AsMemory(0, buffer.Length), cancellationToken).ConfigureAwait(false)) > 0)
+            await using (var input = await response.Content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false))
+            await using (var output = File.Create(downloadPath))
             {
-                await output.WriteAsync(buffer.AsMemory(0, read), cancellationToken).ConfigureAwait(false);
-                readTotal += read;
-
-                if (total > 0)
+                var buffer = new byte[81920];
+                long readTotal = 0;
+                int read;
+                while ((read = await input.ReadAsync(buffer.AsMemory(0, buffer.Length), cancellationToken).ConfigureAwait(false)) > 0)
                 {
-                    var percent = (int)(readTotal * 100 / total);
-                    progress?.Report(new ProgressEventArgs("download", $"Downloading {asset.Name}...", percent));
+                    await output.WriteAsync(buffer.AsMemory(0, read), cancellationToken).ConfigureAwait(false);
+                    readTotal += read;
+
+                    if (total > 0)
+                    {
+                        var percent = (int)(readTotal * 100 / total);
+                        progress?.Report(new ProgressEventArgs("download", $"Downloading {asset.Name}...", percent));
+                    }
                 }
             }
 
-            progress?.Report(new ProgressEventArgs("download", $"Saved {destinationPath}", 100));
+            if (downloadToArchive)
+            {
+                progress?.Report(new ProgressEventArgs("download", $"Extracting {asset.Name}...", 95));
+                ExtractLinuxBinaryFromArchive(downloadPath, asset.Name, destinationPath);
+                progress?.Report(new ProgressEventArgs("download", $"Saved {destinationPath}", 100));
+            }
+            else
+            {
+                progress?.Report(new ProgressEventArgs("download", $"Saved {destinationPath}", 100));
+            }
         }
         catch
         {
             // Delete partial download so a subsequent run doesn't use a truncated file.
-            try { if (File.Exists(destinationPath)) File.Delete(destinationPath); }
+            try { if (File.Exists(downloadPath)) File.Delete(downloadPath); }
             catch { /* best effort */ }
+
+            if (downloadToArchive)
+            {
+                try { if (File.Exists(destinationPath)) File.Delete(destinationPath); }
+                catch { /* best effort */ }
+            }
+
             throw;
+        }
+        finally
+        {
+            if (downloadToArchive)
+            {
+                try { if (File.Exists(downloadPath)) File.Delete(downloadPath); }
+                catch { /* best effort */ }
+            }
+        }
+    }
+
+    /// <summary>
+    /// Extracts the Linux <c>palera1n</c> executable from a release archive into
+    /// <paramref name="destinationPath"/>. Supports the v3 layout
+    /// (<c>bin/palera1n</c> inside <c>.tar.gz</c>).
+    /// </summary>
+    public static void ExtractLinuxBinaryFromArchive(
+        string archivePath,
+        string assetName,
+        string destinationPath)
+    {
+        if (!File.Exists(archivePath))
+        {
+            throw new FileNotFoundException("Release archive not found.", archivePath);
+        }
+
+        if (assetName.EndsWith(".tar.gz", StringComparison.OrdinalIgnoreCase) ||
+            assetName.EndsWith(".tgz", StringComparison.OrdinalIgnoreCase) ||
+            archivePath.EndsWith(".tar.gz", StringComparison.OrdinalIgnoreCase) ||
+            archivePath.EndsWith(".tgz", StringComparison.OrdinalIgnoreCase))
+        {
+            ExtractLinuxBinaryFromTarGz(archivePath, destinationPath);
+            return;
+        }
+
+        throw new NotSupportedException(
+            $"Unsupported palera1n release archive format: {assetName}. Expected .tar.gz.");
+    }
+
+    /// <summary>
+    /// Scans a gzip-compressed tar for <c>bin/palera1n</c> (preferred) or any
+    /// regular-file entry named <c>palera1n</c>, writes it to
+    /// <paramref name="destinationPath"/>, and verifies ELF magic.
+    /// </summary>
+    public static void ExtractLinuxBinaryFromTarGz(string archivePath, string destinationPath)
+    {
+        Directory.CreateDirectory(Path.GetDirectoryName(destinationPath) ?? ".");
+
+        string? stagedPath = null;
+        string? chosenEntry = null;
+
+        try
+        {
+            using var file = File.OpenRead(archivePath);
+            using var gzip = new GZipStream(file, CompressionMode.Decompress);
+            using var reader = new TarReader(gzip);
+
+            TarEntry? entry;
+            while ((entry = reader.GetNextEntry()) is not null)
+            {
+                if (entry.EntryType is not TarEntryType.RegularFile and not TarEntryType.V7RegularFile)
+                {
+                    continue;
+                }
+
+                var name = entry.Name.Replace('\\', '/').TrimStart('.', '/');
+                var fileName = Path.GetFileName(name);
+                if (!string.Equals(fileName, "palera1n", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                var isPreferred = name.Equals("bin/palera1n", StringComparison.OrdinalIgnoreCase)
+                    || name.EndsWith("/bin/palera1n", StringComparison.OrdinalIgnoreCase);
+
+                // Keep the first match; replace if we later find the preferred path.
+                if (stagedPath is not null && !isPreferred &&
+                    chosenEntry is not null &&
+                    (chosenEntry.Equals("bin/palera1n", StringComparison.OrdinalIgnoreCase) ||
+                     chosenEntry.EndsWith("/bin/palera1n", StringComparison.OrdinalIgnoreCase)))
+                {
+                    continue;
+                }
+
+                stagedPath ??= Path.Combine(Path.GetTempPath(), "Palera1nWin-extract-" + Guid.NewGuid().ToString("N"));
+                if (File.Exists(stagedPath))
+                {
+                    File.Delete(stagedPath);
+                }
+
+                entry.ExtractToFile(stagedPath, overwrite: true);
+                chosenEntry = name;
+
+                if (isPreferred)
+                {
+                    // Preferred path found — no need to scan further.
+                    break;
+                }
+            }
+
+            if (stagedPath is null || !File.Exists(stagedPath))
+            {
+                throw new InvalidOperationException(
+                    "Archive did not contain a palera1n binary (expected bin/palera1n).");
+            }
+
+            AssertElfMagic(stagedPath);
+
+            if (File.Exists(destinationPath))
+            {
+                File.Delete(destinationPath);
+            }
+
+            File.Move(stagedPath, destinationPath);
+            stagedPath = null;
+        }
+        finally
+        {
+            if (stagedPath is not null)
+            {
+                try { File.Delete(stagedPath); }
+                catch { /* best effort */ }
+            }
+        }
+    }
+
+    private static void AssertElfMagic(string path)
+    {
+        Span<byte> header = stackalloc byte[4];
+        using (var fs = File.OpenRead(path))
+        {
+            var read = fs.Read(header);
+            if (read < 4 || header[0] != 0x7F || header[1] != (byte)'E' || header[2] != (byte)'L' || header[3] != (byte)'F')
+            {
+                throw new InvalidOperationException(
+                    $"Extracted file is not an ELF binary (bad magic). Path: {path}");
+            }
         }
     }
 

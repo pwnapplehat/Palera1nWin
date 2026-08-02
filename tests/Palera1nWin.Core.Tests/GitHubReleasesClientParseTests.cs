@@ -11,6 +11,7 @@ public sealed class GitHubReleasesClientParseTests
             "name": "v2.3.0",
             "published_at": "2024-05-01T12:00:00Z",
             "body": "Sample release notes",
+            "prerelease": false,
             "assets": [
               {
                 "name": "palera1n-linux-x86_64",

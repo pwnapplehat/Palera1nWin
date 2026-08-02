@@ -1,6 +1,7 @@
 using Palera1nWin.Core.Drivers;
 using Palera1nWin.Core.Interaction;
 using Palera1nWin.Core.Models;
+using Palera1nWin.Core.Releases;
 using Palera1nWin.Core.Services;
 using Palera1nWin.Core.Settings;
 using Palera1nWin.Core.Usb;
@@ -241,7 +242,28 @@ public sealed class JailbreakOrchestrator : IDisposable
             }
 
             Report(JailbreakStage.RunningPalera1n, "Running palera1n payloads...", 75);
-            var options = JailbreakOptions.FromSettings(_settings);
+            string? installedBanner = null;
+            try
+            {
+                installedBanner = await new WslProvisionService(_settings.WslDistro)
+                    .GetInstalledVersionAsync(cancellationToken: cancellationToken)
+                    .ConfigureAwait(false);
+            }
+            catch
+            {
+                // Best effort — fall back to SelectedReleaseTag alone.
+            }
+
+            var options = JailbreakOptions.FromSettings(_settings, installedBanner);
+            if (options.CliGeneration == Palera1nCliGeneration.V3)
+            {
+                ForwardLog(this, new LogLine
+                {
+                    Source = "orchestrator",
+                    Message = "Active palera1n is v3.x — using --cli and remapped debug flag (-d).",
+                });
+            }
+
             var exitCode = await _palera1nHostService.RunPalera1nAsync(toolchain, options, cancellationToken)
                 .ConfigureAwait(false);
 
@@ -444,10 +466,30 @@ public sealed class JailbreakOrchestrator : IDisposable
             return true;
         }
 
-        // If Normal/Recovery, attach into WSL first, then kick palera1n DFU helper (-D).
+        // If Normal/Recovery, get the device into DFU.
+        // Legacy V2: attach into WSL and kick palera1n DFU helper (-D).
+        // V3+: -D/--dfuhelper was removed — prompt for manual DFU and poll the host.
         if (current is null ||
             current.Mode is DeviceMode.Normal or DeviceMode.Recovery or DeviceMode.None or DeviceMode.Busy)
         {
+            var cliGeneration = Palera1nCliCompat.FromTag(_settings.SelectedReleaseTag);
+            try
+            {
+                var installed = await new WslProvisionService(_settings.WslDistro)
+                    .GetInstalledVersionAsync(cancellationToken: cancellationToken)
+                    .ConfigureAwait(false);
+                cliGeneration = Palera1nCliCompat.Resolve(_settings.SelectedReleaseTag, installed);
+            }
+            catch
+            {
+                // Keep tag-based generation.
+            }
+
+            if (!Palera1nCliCompat.SupportsDfuHelper(cliGeneration))
+            {
+                return await WaitForManualDfuAsync(cancellationToken).ConfigureAwait(false);
+            }
+
             if (!_usbipdService.IsAvailable)
             {
                 Fail("usbipd-win is required for DFU helper. Install dorssel.usbipd-win and relaunch as admin.");
@@ -712,6 +754,102 @@ public sealed class JailbreakOrchestrator : IDisposable
         }
 
         Fail("DFU device never appeared on Windows. Do not continue to openra1n/Zadig without DFU.");
+        return false;
+    }
+
+    /// <summary>
+    /// palera1n v3 removed <c>-D</c>/<c>--dfuhelper</c>. Guide the user through
+    /// manual DFU entry and poll the Windows host until 05AC:1227 appears.
+    /// </summary>
+    private async Task<bool> WaitForManualDfuAsync(CancellationToken cancellationToken)
+    {
+        if (HostHasDfuDevice() || IsPongoPresent())
+        {
+            return true;
+        }
+
+        Report(
+            JailbreakStage.EnsuringDfuDriver,
+            "palera1n v3 has no DFU helper — waiting for manual DFU...",
+            18);
+
+        ForwardLog(this, new LogLine
+        {
+            Source = "orchestrator",
+            Message =
+                "Active palera1n is v3.x (no -D/--dfuhelper). Enter DFU manually on the device, then confirm.",
+        });
+
+        if (_userPrompts is not null)
+        {
+            var ok = await _userPrompts.ConfirmAsync(
+                new UserPromptRequest
+                {
+                    Title = "Enter DFU mode",
+                    Message =
+                        "palera1n 3.x no longer ships a DFU helper (-D was removed).\n\n" +
+                        "Put the device into DFU, then click OK:\n" +
+                        "• iPhone 8 / X: hold Side + Volume Down ~8s, release Side, keep holding Volume Down until the screen stays black.\n" +
+                        "• Home-button devices: hold Home + Power ~8s, release Power, keep holding Home.\n\n" +
+                        "Click Cancel to abort.",
+                    ConfirmText = "OK — device is in DFU",
+                    CancelText = "Cancel",
+                },
+                cancellationToken).ConfigureAwait(false);
+
+            if (!ok)
+            {
+                Fail("User cancelled the manual DFU prompt.");
+                return false;
+            }
+        }
+        else
+        {
+            ForwardLog(this, new LogLine
+            {
+                Source = "orchestrator",
+                Message = "No UI prompt service — polling for DFU on the host. Enter DFU now.",
+                IsError = true,
+            });
+        }
+
+        var deadline = DateTimeOffset.UtcNow.AddMinutes(3);
+        var lastHint = DateTimeOffset.MinValue;
+        while (DateTimeOffset.UtcNow < deadline)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+
+            if (HostHasDfuDevice())
+            {
+                ForwardLog(this, new LogLine
+                {
+                    Source = "orchestrator",
+                    Message = "DFU confirmed on host after manual entry.",
+                });
+                return true;
+            }
+
+            if (IsPongoPresent())
+            {
+                return true;
+            }
+
+            if ((DateTimeOffset.UtcNow - lastHint).TotalSeconds >= 10)
+            {
+                lastHint = DateTimeOffset.UtcNow;
+                ForwardLog(this, new LogLine
+                {
+                    Source = "orchestrator",
+                    Message = "Still waiting for DFU (05AC:1227) after manual DFU prompt...",
+                });
+            }
+
+            await Task.Delay(750, cancellationToken).ConfigureAwait(false);
+        }
+
+        Fail(
+            "Device did not appear in DFU after the manual prompt. " +
+            "Enter DFU again and click Start Jailbreak.");
         return false;
     }
 

@@ -5,6 +5,11 @@ namespace Palera1nWin.Core.Tests;
 
 public sealed class PongoCompatibilityTests
 {
+    public PongoCompatibilityTests()
+    {
+        PongoEraMap.ResetToBuiltIn();
+    }
+
     private static byte[] FakeBinary(params string[] embeddedStrings)
     {
         // Simulate a stripped executable: real code/data bytes surrounding
@@ -76,6 +81,8 @@ public sealed class PongoCompatibilityTests
     [InlineData("v2.1-beta.1", "2.6.3")]
     [InlineData("v2.2.1", "2.6.3")]
     [InlineData("v2.3", "2.6.3")]
+    [InlineData("v2.4", "2.6.3")]
+    [InlineData("v3.0.0-beta.1", "2.6.3")]
     public void KnownEras_MatchesEmpiricallyTestedHistory(string tag, string expectedEra)
     {
         Assert.True(PongoCompatibility.KnownEras.TryGetValue(tag, out var era));
@@ -85,7 +92,16 @@ public sealed class PongoCompatibilityTests
     [Fact]
     public void CheckTag_ReturnsCompatible_ForCurrentEraRelease()
     {
-        var result = PongoCompatibility.CheckTag("v2.2.1", bundledOpenRa1nPongoVersion: "2.6.3");
+        var result = PongoCompatibility.CheckTag("v2.4", bundledOpenRa1nPongoVersion: "2.6.3");
+
+        Assert.Equal(PongoCompatibilityLevel.Compatible, result.Level);
+        Assert.Equal("2.6.3", result.DetectedVersion);
+    }
+
+    [Fact]
+    public void CheckTag_ReturnsCompatible_ForV3Beta()
+    {
+        var result = PongoCompatibility.CheckTag("v3.0.0-beta.1", bundledOpenRa1nPongoVersion: "2.6.3");
 
         Assert.Equal(PongoCompatibilityLevel.Compatible, result.Level);
         Assert.Equal("2.6.3", result.DetectedVersion);
