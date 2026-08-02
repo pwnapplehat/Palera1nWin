@@ -67,6 +67,7 @@ foreach ($d in $dirs) {
 $files = @(
     @("dist\openra1n-win\openra1n.exe",       "dist\openra1n-win\openra1n.exe"),
     @("dist\openra1n-win\libusb-1.0.dll",     "dist\openra1n-win\libusb-1.0.dll"),
+    @("dist\openra1n-win\libusbK.dll",        "dist\openra1n-win\libusbK.dll"),
     @("dist\native\wdi-simple.exe",           "dist\native\wdi-simple.exe"),
     @("dist\native\zadig.exe",                 "dist\native\zadig.exe"),
     @("dist\native\gaster.exe",                "dist\native\gaster.exe"),

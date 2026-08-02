@@ -188,8 +188,8 @@ public sealed class JailbreakOrchestrator : IDisposable
                     {
                         Source = "orchestrator",
                         Message =
-                            "libusbK watchdog paused during openra1n. Two-phase: checkm8 → stop on YOLO/WinUSB → " +
-                            "rebind libusbK → openra1n upload-only (Pongo).",
+                            "libusbK watchdog paused during openra1n. Two-phase: checkm8 → stop on stable YOLO → " +
+                            "keep WinUSB/libusbK → openra1n --upload-only (Pongo).",
                     });
 
                     var pongoReached = await _openRa1nService.RunUntilPongoAsync(toolchain, cancellationToken)

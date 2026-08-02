@@ -9,13 +9,14 @@ namespace Palera1nWin.Core.Services;
 /// <summary>
 /// Runs Windows <c>openra1n.exe</c> until PongoOS (05AC:4141) appears.
 ///
-/// Windows checkm8 almost always re-enums into YOLO DFU on WinUSB mid-flight.
-/// Rebinding libusbK under a live openra1n process causes ACCESS_VIOLATION;
-/// never rebinding leaves openra1n hung on YOLO+WinUSB. The reliable dance
-/// (matching manual Zadig guides) is two-phase:
-///   1) openra1n from clean DFU until YOLO is stable
-///   2) stop openra1n → install libusbK on YOLO → start openra1n again
-///      (patched binary skips exploit on YOLO: and uploads Pongo)
+/// checkm8 on Windows usually re-enums YOLO DFU onto WinUSB. Rebinding drivers
+/// under a live openra1n process causes ACCESS_VIOLATION. Forcing libusbK for
+/// the upload-only phase can also leave stock libusb unable to open the device.
+///
+/// Reliable dance with the Palera1nWin-hardened openra1n:
+///   1) openra1n from clean DFU until YOLO is stable on a host driver (WinUSB or libusbK)
+///   2) stop openra1n → keep that driver (do not force a rebind) → start upload-only
+///      (<c>--upload-only</c>; case-insensitive YOLO skips exploit and boots Pongo)
 /// </summary>
 public sealed class OpenRa1nService : IDisposable
 {
@@ -25,7 +26,7 @@ public sealed class OpenRa1nService : IDisposable
     private readonly TimeSpan _pongoTimeout;
     private readonly TimeSpan _postUploadGrace;
     private readonly TimeSpan _stuckTimeout;
-    private readonly TimeSpan _yoloWinUsbGrace;
+    private readonly TimeSpan _yoloStableGrace;
 
     public OpenRa1nService(
         AppleUsbMonitor? monitor = null,
@@ -33,7 +34,7 @@ public sealed class OpenRa1nService : IDisposable
         TimeSpan? pongoTimeout = null,
         TimeSpan? postUploadGrace = null,
         TimeSpan? stuckTimeout = null,
-        TimeSpan? yoloWinUsbGrace = null)
+        TimeSpan? yoloStableGrace = null)
     {
         if (monitor is null)
         {
@@ -50,8 +51,8 @@ public sealed class OpenRa1nService : IDisposable
         _pongoTimeout = pongoTimeout ?? TimeSpan.FromMinutes(10);
         _postUploadGrace = postUploadGrace ?? TimeSpan.FromSeconds(90);
         _stuckTimeout = stuckTimeout ?? TimeSpan.FromSeconds(60);
-        // How long YOLO may sit on a non-libusbK driver before we stop + rebind.
-        _yoloWinUsbGrace = yoloWinUsbGrace ?? TimeSpan.FromSeconds(8);
+        // How long YOLO must sit on a host-usable driver before we stop for upload-only.
+        _yoloStableGrace = yoloStableGrace ?? TimeSpan.FromSeconds(8);
     }
 
     public event EventHandler<LogLine>? LogReceived;
@@ -73,14 +74,14 @@ public sealed class OpenRa1nService : IDisposable
         _monitor.PollNow();
         var pre = FindDfuDevice();
 
-        // Already YOLO: skip phase 1 — rebind if needed, then upload-only run.
+        // Already YOLO: skip phase 1 — keep host driver, then upload-only run.
         if (pre is not null && pre.Mode == DeviceMode.YoloDfu)
         {
             Emit(
                 "openra1n",
                 "Device already in YOLO DFU — using upload-only path (skip checkm8, boot Pongo).");
 
-            if (!await EnsureYoloLibusbKAsync(toolchainRoot, overallCts.Token).ConfigureAwait(false))
+            if (!await EnsureYoloHostDriverAsync(toolchainRoot, overallCts.Token).ConfigureAwait(false))
             {
                 return false;
             }
@@ -90,22 +91,24 @@ public sealed class OpenRa1nService : IDisposable
                     toolchainRoot,
                     phaseLabel: "phase-2/upload",
                     allowStartOnYolo: true,
-                    stopOnYoloWinUsb: false,
+                    stopOnYoloStable: false,
+                    uploadOnly: true,
                     overallCts.Token)
                 .ConfigureAwait(false);
         }
 
         Emit(
             "openra1n",
-            "Two-phase openra1n: (1) checkm8 until YOLO, (2) rebind libusbK, then Pongo upload.");
+            "Two-phase openra1n: (1) checkm8 until YOLO, (2) keep WinUSB/libusbK, then Pongo upload-only.");
 
-        // Phase 1 — exploit until YOLO on wrong driver, or Pongo already, or natural exit.
+        // Phase 1 — exploit until YOLO is stable on a host driver, or Pongo already.
         var phase1 = await RunOpenRa1nAttemptAsync(
                 executable,
                 toolchainRoot,
                 phaseLabel: "phase-1/checkm8",
                 allowStartOnYolo: false,
-                stopOnYoloWinUsb: true,
+                stopOnYoloStable: true,
+                uploadOnly: false,
                 overallCts.Token)
             .ConfigureAwait(false);
 
@@ -133,17 +136,17 @@ public sealed class OpenRa1nService : IDisposable
         Emit(
             "openra1n",
             $"Phase 1 reached {afterPhase1.Mode} (service={afterPhase1.Service ?? "none"}). " +
-            "Stopping openra1n and rebinding libusbK before Pongo upload...");
+            "Stopping openra1n; keeping host driver for Pongo upload (no forced libusbK rebind)...");
 
-        // Ensure process is gone before touching drivers.
+        // Ensure process is gone before starting phase 2.
         await WaitForOpenRa1nExitAsync(TimeSpan.FromSeconds(5), overallCts.Token).ConfigureAwait(false);
 
-        if (!await EnsureYoloLibusbKAsync(toolchainRoot, overallCts.Token).ConfigureAwait(false))
+        if (!await EnsureYoloHostDriverAsync(toolchainRoot, overallCts.Token).ConfigureAwait(false))
         {
             return false;
         }
 
-        // Brief settle so libusb sees the rebound device.
+        // Brief settle so libusb re-sees the device after process exit.
         await Task.Delay(2000, overallCts.Token).ConfigureAwait(false);
 
         return await RunOpenRa1nAttemptAsync(
@@ -151,7 +154,8 @@ public sealed class OpenRa1nService : IDisposable
                 toolchainRoot,
                 phaseLabel: "phase-2/upload",
                 allowStartOnYolo: true,
-                stopOnYoloWinUsb: false,
+                stopOnYoloStable: false,
+                uploadOnly: true,
                 overallCts.Token)
             .ConfigureAwait(false);
     }
@@ -161,7 +165,8 @@ public sealed class OpenRa1nService : IDisposable
         string toolchainRoot,
         string phaseLabel,
         bool allowStartOnYolo,
-        bool stopOnYoloWinUsb,
+        bool stopOnYoloStable,
+        bool uploadOnly,
         CancellationToken cancellationToken)
     {
         _monitor.PollNow();
@@ -177,19 +182,24 @@ public sealed class OpenRa1nService : IDisposable
             return false;
         }
 
-        Emit("openra1n", $"[{phaseLabel}] Starting {executable}");
+        var args = uploadOnly ? new[] { "--upload-only" } : Array.Empty<string>();
+        Emit(
+            "openra1n",
+            uploadOnly
+                ? $"[{phaseLabel}] Starting {executable} --upload-only"
+                : $"[{phaseLabel}] Starting {executable}");
 
         using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
 
         var uploadFinished = false;
         var lastOutputTime = DateTimeOffset.UtcNow;
         var lastStageLog = DateTimeOffset.MinValue;
-        DateTimeOffset? yoloWrongDriverSince = null;
-        var stoppedForRebind = false;
+        DateTimeOffset? yoloStableSince = null;
+        var stoppedForPhase2 = false;
 
         var runTask = ProcessRunner.RunAsync(
             executable,
-            Array.Empty<string>(),
+            args,
             workingDirectory: Path.GetDirectoryName(executable),
             cancellationToken: linkedCts.Token,
             onStdoutLine: line =>
@@ -235,53 +245,53 @@ public sealed class OpenRa1nService : IDisposable
                 Emit("openra1n", $"[{phaseLabel}] checkm8 stage: {device.Mode} service={svc ?? "(none)"}");
             }
 
-            if (stopOnYoloWinUsb && device is not null && device.Mode == DeviceMode.YoloDfu)
+            if (stopOnYoloStable && device is not null && device.Mode == DeviceMode.YoloDfu)
             {
                 var svc = DriverInstaller.ResolveServiceName(device.DeviceId)
                           ?? DriverInstaller.DetectService(device)
                           ?? device.Service;
 
-                if (!DriverInstaller.IsLibusbKService(svc) &&
-                    !DriverInstaller.IsUsbipdStubService(svc))
+                if (DriverInstaller.IsUsbipdStubService(svc))
                 {
-                    yoloWrongDriverSince ??= DateTimeOffset.UtcNow;
-                    if (DateTimeOffset.UtcNow - yoloWrongDriverSince >= _yoloWinUsbGrace)
+                    yoloStableSince = null;
+                }
+                else if (IsHostUsableAppleDriver(svc))
+                {
+                    yoloStableSince ??= DateTimeOffset.UtcNow;
+                    if (DateTimeOffset.UtcNow - yoloStableSince >= _yoloStableGrace)
                     {
                         Emit(
                             "openra1n",
-                            $"[{phaseLabel}] YOLO DFU on {svc ?? "non-libusbK"} for " +
-                            $"{(int)_yoloWinUsbGrace.TotalSeconds}s — stopping openra1n to rebind libusbK " +
-                            "(manual Zadig step, automated).");
-                        stoppedForRebind = true;
+                            $"[{phaseLabel}] YOLO DFU stable on {svc ?? "host-driver"} for " +
+                            $"{(int)_yoloStableGrace.TotalSeconds}s — stopping for upload-only phase.");
+                        stoppedForPhase2 = true;
                         linkedCts.Cancel();
                         break;
                     }
                 }
                 else
                 {
-                    yoloWrongDriverSince = null;
+                    yoloStableSince = null;
                 }
             }
 
-            // Stuck: no stdout. On phase 1 with YOLO present, treat as rebind signal.
-            // Phase 2 upload is often silent (fully buffered stdout / long USB xfer);
-            // if YOLO|PWND is already on libusbK, keep waiting for 05AC:4141 — overall
-            // timeout still bounds the attempt.
+            // Stuck: no stdout. Phase 1 with YOLO → hand off to upload-only.
+            // Phase 2 with YOLO on WinUSB/libusbK → keep waiting (overall timeout bounds us).
             if (!runTask.IsCompleted &&
                 DateTimeOffset.UtcNow - lastOutputTime > _stuckTimeout)
             {
                 _monitor.PollNow();
                 var stuckDevice = FindDfuDevice();
-                if (stopOnYoloWinUsb &&
+                if (stopOnYoloStable &&
                     stuckDevice is not null &&
                     stuckDevice.Mode is DeviceMode.YoloDfu or DeviceMode.PwnedDfu)
                 {
                     Emit(
                         "openra1n",
                         $"[{phaseLabel}] No openra1n output for {(int)_stuckTimeout.TotalSeconds}s " +
-                        $"but device is {stuckDevice.Mode} — stopping for libusbK rebind / phase 2.",
+                        $"but device is {stuckDevice.Mode} — stopping for upload-only phase.",
                         isError: true);
-                    stoppedForRebind = true;
+                    stoppedForPhase2 = true;
                     linkedCts.Cancel();
                     break;
                 }
@@ -293,12 +303,12 @@ public sealed class OpenRa1nService : IDisposable
                     var stuckSvc = DriverInstaller.ResolveServiceName(stuckDevice.DeviceId)
                                    ?? DriverInstaller.DetectService(stuckDevice)
                                    ?? stuckDevice.Service;
-                    if (DriverInstaller.IsLibusbKService(stuckSvc))
+                    if (IsHostUsableAppleDriver(stuckSvc))
                     {
                         Emit(
                             "openra1n",
                             $"[{phaseLabel}] No openra1n stdout for {(int)_stuckTimeout.TotalSeconds}s, " +
-                            $"but {stuckDevice.Mode}+libusbK is present — waiting for Pongo " +
+                            $"but {stuckDevice.Mode}+{stuckSvc ?? "driver"} is present — waiting for Pongo " +
                             "(upload may be silent; overall timeout still applies).");
                         lastOutputTime = DateTimeOffset.UtcNow;
                         continue;
@@ -341,13 +351,13 @@ public sealed class OpenRa1nService : IDisposable
                     "Usually a driver was rebound under a live process, or DFU was on VBoxUSB.",
                     isError: true);
             }
-            else if (!stoppedForRebind)
+            else if (!stoppedForPhase2)
             {
                 Emit("openra1n", $"[{phaseLabel}] openra1n exited with code {result.ExitCode}");
             }
             else
             {
-                Emit("openra1n", $"[{phaseLabel}] openra1n stopped for YOLO libusbK rebind.");
+                Emit("openra1n", $"[{phaseLabel}] openra1n stopped for upload-only handoff.");
             }
 
             if (LooksLikePongoUploadFinished(result.CombinedOutput))
@@ -359,10 +369,10 @@ public sealed class OpenRa1nService : IDisposable
         {
             Emit(
                 "openra1n",
-                stoppedForRebind
-                    ? $"[{phaseLabel}] openra1n cancelled for rebind."
+                stoppedForPhase2
+                    ? $"[{phaseLabel}] openra1n cancelled for upload-only handoff."
                     : $"[{phaseLabel}] openra1n wait cancelled/timed out.",
-                isError: !stoppedForRebind);
+                isError: !stoppedForPhase2);
         }
 
         if (await TryDetectPongoAsync(cancellationToken).ConfigureAwait(false))
@@ -371,7 +381,7 @@ public sealed class OpenRa1nService : IDisposable
         }
 
         // Intentional stop for phase-2 handoff — not a failure yet.
-        if (stoppedForRebind)
+        if (stoppedForPhase2)
         {
             return false;
         }
@@ -403,7 +413,7 @@ public sealed class OpenRa1nService : IDisposable
             }
         }
 
-        if (!stopOnYoloWinUsb)
+        if (!stopOnYoloStable)
         {
             Emit("openra1n", $"[{phaseLabel}] PongoOS USB device (05AC:4141) not seen.", isError: true);
         }
@@ -411,35 +421,53 @@ public sealed class OpenRa1nService : IDisposable
         return false;
     }
 
-    private async Task<bool> EnsureYoloLibusbKAsync(string toolchainRoot, CancellationToken cancellationToken)
+    /// <summary>
+    /// Ensure YOLO/DFU is on a host driver openra1n can talk to (WinUSB or libusbK).
+    /// Prefer leaving the current driver alone — forced libusbK rebind after phase 1
+    /// has caused silent open hangs with statically-linked libusb.
+    /// Only install libusbK when the device is on stub/Apple/empty.
+    /// </summary>
+    private async Task<bool> EnsureYoloHostDriverAsync(string toolchainRoot, CancellationToken cancellationToken)
     {
         _monitor.PollNow();
         var device = FindDfuDevice();
         if (device is null)
         {
-            Emit("openra1n", "YOLO/DFU device disappeared before libusbK rebind.", isError: true);
+            Emit("openra1n", "YOLO/DFU device disappeared before host-driver check.", isError: true);
             return false;
         }
 
         var service = DriverInstaller.ResolveServiceName(device.DeviceId)
-                      ?? DriverInstaller.DetectService(device);
-        if (DriverInstaller.IsLibusbKService(service))
+                      ?? DriverInstaller.DetectService(device)
+                      ?? device.Service;
+
+        if (IsHostUsableAppleDriver(service))
         {
-            Emit("openra1n", $"YOLO/DFU already on libusbK (mode={device.Mode}).");
+            Emit(
+                "openra1n",
+                $"YOLO/DFU already on host-usable driver {service} (mode={device.Mode}) — keeping it.");
             return true;
         }
 
-        Emit(
-            "openra1n",
-            $"Rebinding YOLO/DFU to libusbK (was {service ?? "none"}, mode={device.Mode})...");
+        if (DriverInstaller.IsUsbipdStubService(service))
+        {
+            Emit(
+                "openra1n",
+                $"YOLO/DFU is on usbipd stub ({service}) — replacing with libusbK so openra1n can open it...");
+        }
+        else
+        {
+            Emit(
+                "openra1n",
+                $"YOLO/DFU on unusable service {service ?? "none"} — installing libusbK...");
+        }
 
         if (_settings is null)
         {
-            // Fallback without settings: call wdi-simple directly.
             var wdi = Paths.GetWdiSimpleExecutable(toolchainRoot);
             if (!File.Exists(wdi))
             {
-                Emit("openra1n", "wdi-simple.exe missing — cannot rebind libusbK.", isError: true);
+                Emit("openra1n", "wdi-simple.exe missing — cannot install libusbK.", isError: true);
                 return false;
             }
 
@@ -449,15 +477,16 @@ public sealed class OpenRa1nService : IDisposable
                 await DriverInstaller.RunWdiSimpleOnceAsync(wdi, 0x1227, cancellationToken)
                     .ConfigureAwait(false);
                 await Task.Delay(1000, cancellationToken).ConfigureAwait(false);
-                var after = DriverInstaller.ResolveServiceName(FindDfuDevice()?.DeviceId ?? string.Empty);
-                if (DriverInstaller.IsLibusbKService(after))
+                var after = DriverInstaller.ResolveServiceName(FindDfuDevice()?.DeviceId ?? string.Empty)
+                            ?? FindDfuDevice()?.Service;
+                if (IsHostUsableAppleDriver(after))
                 {
-                    Emit("openra1n", "libusbK rebound on YOLO/DFU via wdi-simple.");
+                    Emit("openra1n", $"Host driver ready on YOLO/DFU ({after}).");
                     return true;
                 }
             }
 
-            Emit("openra1n", "Failed to rebind libusbK on YOLO/DFU.", isError: true);
+            Emit("openra1n", "Failed to install a host-usable driver on YOLO/DFU.", isError: true);
             return false;
         }
 
@@ -466,18 +495,25 @@ public sealed class OpenRa1nService : IDisposable
         var result = await installer.EnsureLibusbKAsync(0x1227, progress, cancellationToken)
             .ConfigureAwait(false);
 
-        if (result is DriverInstallResult.Installed or DriverInstallResult.AlreadyOk)
+        _monitor.PollNow();
+        var finalSvc = DriverInstaller.ResolveServiceName(FindDfuDevice()?.DeviceId ?? string.Empty)
+                       ?? FindDfuDevice()?.Service;
+        if (result is DriverInstallResult.Installed or DriverInstallResult.AlreadyOk ||
+            IsHostUsableAppleDriver(finalSvc))
         {
-            Emit("openra1n", "libusbK ready on YOLO/DFU for Pongo upload.");
+            Emit("openra1n", $"Host driver ready on YOLO/DFU for Pongo upload ({finalSvc ?? "ok"}).");
             return true;
         }
 
         Emit(
             "openra1n",
-            "Could not install libusbK on YOLO DFU. In Zadig: Apple DFU (YOLO) → libusbK → Replace Driver, then retry.",
+            "Could not get WinUSB/libusbK on YOLO DFU. In Zadig: Apple DFU (YOLO) → WinUSB or libusbK → Replace Driver, then retry.",
             isError: true);
         return false;
     }
+
+    private static bool IsHostUsableAppleDriver(string? service)
+        => DriverInstaller.IsWinUsbService(service) || DriverInstaller.IsLibusbKService(service);
 
     private static async Task WaitForOpenRa1nExitAsync(TimeSpan timeout, CancellationToken cancellationToken)
     {
