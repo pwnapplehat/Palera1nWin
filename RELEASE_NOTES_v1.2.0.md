@@ -12,7 +12,6 @@ Hardened Windows openra1n path that completed a full jailbreak on A11 (T8015), p
 - Faster YOLO→phase-2 handoff when libusb reports IO errors on WinUSB
 - Existing: palera1n **v3** tar.gz + CLI remap, dynamic `compatibility/pongo-eras.txt`
 
-## Test plan
-- [x] 76 Core unit tests
-- [x] Live: phase1→YOLO→libusbK→Pongo→palera1n `bootx` (session-20260802-173756)
-- [ ] Retest once with 1.2.0: confirm Pongo→payload gap is much shorter (no wdi on 4141)
+## Artifact
+- `Palera1nWin-win-x64.zip`
+- SHA256: `4B5E8A9F9A2850A7F3CDA5000A418EB95586F7CB09ACD9CC6BAA7AD2B7D47F76`
