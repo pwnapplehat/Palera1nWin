@@ -56,9 +56,11 @@ public sealed class OpenRa1nService : IDisposable
         {
             Emit(
                 "openra1n",
-                "WARNING: Device has YOLO from a previous session. openra1n may hang on stale YOLO. " +
-                "If it hangs for 60s, force-reboot the device (Side + Volume Down 10s) and re-enter clean DFU.",
+                "Device is already in YOLO DFU from a previous attempt. openra1n cannot safely " +
+                "continue from stale YOLO — refusing to start. Force-reboot the iPhone " +
+                "(Volume Up → Volume Down → hold Side until Apple logo), enter CLEAN DFU, then retry.",
                 isError: true);
+            return false;
         }
 
         Emit("openra1n", $"Starting {executable} (wait up to {(int)_pongoTimeout.TotalSeconds}s for Pongo)");
@@ -149,7 +151,10 @@ public sealed class OpenRa1nService : IDisposable
             {
                 Emit(
                     "openra1n",
-                    "openra1n crashed (ACCESS_VIOLATION). Usually DFU was on VBoxUSB/usbipd stub instead of libusbK.",
+                    "openra1n crashed (ACCESS_VIOLATION). Common causes: (1) libusbK was " +
+                    "re-installed mid-exploit under a live openra1n (YOLO/WinUSB flip) — fixed in " +
+                    "current builds by pausing the driver watchdog during openra1n; (2) DFU was on " +
+                    "VBoxUSB/usbipd stub instead of libusbK. Force-reboot to clean DFU and retry.",
                     isError: true);
             }
             else

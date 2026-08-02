@@ -168,23 +168,40 @@ public sealed class JailbreakOrchestrator : IDisposable
                     Message = $"DFU host driver OK: {dfuService} (mode={dfuDevice.Mode})",
                 });
 
-                // Step 2: NOW start the watchdog — it keeps libusbK alive during openra1n
-                // re-enumerations (Windows flips to WinUSB on every re-enum). The initial
-                // install is already done, so the watchdog only fires if openra1n causes a flip.
-                using var driverWatch = new LibusbKWatchdog(_monitor, _settings);
+                // Step 2: Start the watchdog for post-openra1n / Pongo flips only.
+                // During checkm8, openra1n holds USB handles across YOLO re-enumeration;
+                // mid-flight wdi-simple under that process causes ACCESS_VIOLATION
+                // (confirmed in user logs: YoloDfu→WINUSB → Re-applying libusbK → AV ~2s later).
+                using var driverWatch = new LibusbKWatchdog(_monitor, _settings)
+                {
+                    ProtectCheckm8Stage = true,
+                };
                 driverWatch.LogReceived += ForwardLog;
                 driverWatch.Start();
                 try
                 {
                     Report(JailbreakStage.RunningOpenRa1n, "Running openra1n until PongoOS...", 40);
+
+                    // Soft-pause as well so even clean-DFU flips aren't "fixed" mid-run.
+                    driverWatch.IsPaused = true;
+                    ForwardLog(this, new LogLine
+                    {
+                        Source = "orchestrator",
+                        Message =
+                            "libusbK watchdog paused for openra1n (will not touch YOLO/DFU drivers mid-exploit).",
+                    });
+
                     var pongoReached = await _openRa1nService.RunUntilPongoAsync(toolchain, cancellationToken)
                         .ConfigureAwait(false);
+
+                    driverWatch.IsPaused = false;
 
                     if (!pongoReached)
                     {
                         Fail(
                             "PongoOS USB (05AC:4141) not seen in time after openra1n. " +
-                            "If Device tab already shows PongoOS, just Start Jailbreak again — it will skip openra1n.");
+                            "If Device tab already shows PongoOS, just Start Jailbreak again — it will skip openra1n. " +
+                            "If openra1n ACCESS_VIOLATIONed, force-reboot to clean DFU (no YOLO) and retry.");
                         return JailbreakStage.Failed;
                     }
 
@@ -203,6 +220,7 @@ public sealed class JailbreakOrchestrator : IDisposable
                 }
                 finally
                 {
+                    driverWatch.IsPaused = false;
                     driverWatch.LogReceived -= ForwardLog;
                     driverWatch.Stop();
                 }

@@ -47,8 +47,22 @@ public sealed class LibusbKWatchdog : IDisposable
     /// <summary>
     /// When true, the watchdog skips all ticks. Set by MainViewModel during jailbreak
     /// so the orchestrator's own watchdog doesn't conflict with the global one.
+    /// Soft pause only — an in-flight <c>wdi-simple</c> already inside
+    /// <see cref="TickAsync"/> is not cancelled; prefer pausing before starting
+    /// openra1n, and use <see cref="ProtectCheckm8Stage"/> as a hard skip.
     /// </summary>
     public bool IsPaused { get; set; }
+
+    /// <summary>
+    /// When true, never re-apply drivers for PID 0x1227 while the device is in
+    /// <see cref="DeviceMode.YoloDfu"/> or <see cref="DeviceMode.PwnedDfu"/>.
+    /// openra1n holds USB handles across checkm8 re-enumeration; mid-flight
+    /// <c>wdi-simple</c> tears the stack down and reliably causes ACCESS_VIOLATION.
+    /// Clean pre-exploit DFU and Pongo (0x4141) are still corrected.
+    /// </summary>
+    public bool ProtectCheckm8Stage { get; set; }
+
+    private bool _loggedCheckm8Protection;
 
     public void Start()
     {
@@ -187,6 +201,44 @@ public sealed class LibusbKWatchdog : IDisposable
                 continue;
             }
 
+            // CRITICAL: during openra1n checkm8, YOLO/Pwned DFU re-enums often show
+            // WinUSB/empty service for a moment. Replacing the driver underneath a live
+            // openra1n process = ACCESS_VIOLATION (0xC0000005). Leave it alone.
+            if (ProtectCheckm8Stage &&
+                device.ProductId == 0x1227 &&
+                device.Mode is DeviceMode.YoloDfu or DeviceMode.PwnedDfu)
+            {
+                if (!_loggedCheckm8Protection)
+                {
+                    _loggedCheckm8Protection = true;
+                    Emit(
+                        "driver-watch",
+                        $"PID 0x1227 is {device.Mode} (service={service ?? "none"}) — " +
+                        "not re-applying libusbK while openra1n owns the USB stack.");
+                }
+
+                continue;
+            }
+
+            // Defense in depth: if openra1n.exe is already running, never yank PID 1227.
+            if (device.ProductId == 0x1227 && IsOpenRa1nProcessRunning())
+            {
+                if (!_loggedCheckm8Protection)
+                {
+                    _loggedCheckm8Protection = true;
+                    Emit(
+                        "driver-watch",
+                        "openra1n.exe is running — skipping libusbK re-apply for DFU/YOLO.");
+                }
+
+                continue;
+            }
+
+            if (IsPaused)
+            {
+                continue;
+            }
+
             if (!_settings.AutoInstallDrivers)
             {
                 if (!_loggedAutoOff)
@@ -228,6 +280,16 @@ public sealed class LibusbKWatchdog : IDisposable
             {
                 cancellationToken.ThrowIfCancellationRequested();
 
+                if (IsPaused ||
+                    (ProtectCheckm8Stage &&
+                     device.ProductId == 0x1227 &&
+                     device.Mode is DeviceMode.YoloDfu or DeviceMode.PwnedDfu) ||
+                    (device.ProductId == 0x1227 && IsOpenRa1nProcessRunning()))
+                {
+                    Emit("driver-watch", "Aborting libusbK re-apply — openra1n critical section.");
+                    break;
+                }
+
                 _lastAttempt[device.ProductId] = DateTimeOffset.UtcNow;
                 ReinstallCount++;
                 Emit(
@@ -264,6 +326,18 @@ public sealed class LibusbKWatchdog : IDisposable
                     await Task.Delay(500, cancellationToken).ConfigureAwait(false);
                 }
             }
+        }
+    }
+
+    private static bool IsOpenRa1nProcessRunning()
+    {
+        try
+        {
+            return System.Diagnostics.Process.GetProcessesByName("openra1n").Length > 0;
+        }
+        catch
+        {
+            return false;
         }
     }
 

@@ -11,7 +11,7 @@ Production-grade **Windows GUI** for [palera1n](https://github.com/palera1n/pale
 - Fluent dark UI (WPF-UI 4.3, Acrylic backdrop, teal accent)
 - One-click jailbreak orchestrator: DFU helper → libusbK → openra1n (Pongo 2.6.3) → palera1n payloads
 - Device live monitor (Normal / Recovery / DFU / YOLO / Pongo)
-- Driver assist for `05AC:1227` / `1281` / `4141` (auto when possible, Zadig fallback)
+- Driver assist for `05AC:1227` / `1281` / `4141` (libusbK before openra1n; watchdog **paused** during the exploit so mid-YOLO `wdi-simple` cannot ACCESS_VIOLATION openra1n)
 - **Fix Windows Drivers** — one-click restore of default Apple drivers after jailbreak (removes libusbK/WinUSB so iTunes/Apple Devices can see the phone again)
 - **UsbDk uninstall** — one-click removal of the conflicting UsbDk filter driver
 - Fetch / select palera1n versions from GitHub Releases (including prereleases such as **v3.0.0-beta**)
@@ -109,8 +109,11 @@ After a jailbreak session, the Apple USB device may still be on the `libusbK` dr
 - Open the **Device** tab → click **Fix Windows Drivers**. This removes `libusbK`/`WinUSB` from all connected Apple devices and triggers a hardware re-scan so Windows re-installs the stock Apple driver. The device will briefly disconnect and reconnect.
 
 ### "openra1n exited with code -1073741819 (ACCESS_VIOLATION)"
-The DFU device was on the wrong driver (`VBoxUSB`/`WinUSB` instead of `libusbK`). The app auto-fixes this, but if it persists:
-- Close the app, open Zadig (bundled in `toolchain\dist\native\zadig.exe`), select `Apple Mobile USB (DFU)` → replace driver with `libusbK` → retry.
+Usually one of:
+1. **Driver yanked mid-exploit** — Windows briefly shows WinUSB on YOLO DFU and an older app build re-ran `wdi-simple` under a live `openra1n` (kills the USB stack). Current builds **pause** the libusbK watchdog for the entire openra1n run.
+2. **Wrong host driver before start** — DFU was on `VBoxUSB`/usbipd stub instead of `libusbK`.
+
+Recovery: force-reboot the phone to **clean DFU** (no YOLO), confirm Device tab shows DFU + libusbK, then Start Jailbreak again. If it still fails: Zadig → Apple DFU → libusbK → Replace Driver.
 
 ### "PongoOS USB device never appeared"
 `openra1n` ran but PongoOS didn't enumerate. Usually a stale YOLO state:
