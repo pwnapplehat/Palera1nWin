@@ -34,6 +34,8 @@ dist/
 
 # Release artifacts
 Palera1nWin-win-x64.zip
+Palera1nWin-local-*.zip
+publish-local*/
 
 # Visual Studio / VS Code
 .vs/
