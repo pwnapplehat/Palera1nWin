@@ -141,7 +141,7 @@ wait_usb_handle(usb_handle_t *handle, usb_check_cb_t usb_check_cb, void *arg) {
 				return true;
 			}
 
-			if ((attempts % 400) == 0) {
+			if ((attempts % 50) == 0) {
 				LOG_ERROR("DFU device opened but check callback rejected it (bad serial/cpid?)");
 			}
 			libusb_close(handle->device);
@@ -149,7 +149,9 @@ wait_usb_handle(usb_handle_t *handle, usb_check_cb_t usb_check_cb, void *arg) {
 		}
 
 		attempts++;
-		sleep_ms(usb_timeout ? usb_timeout : 5);
+		/* Rejected opens (unreadable serial after re-enum) must not spin at usb_timeout=5.
+		 * Hammering blocks Windows PnP from completing YOLO → WinUSB. */
+		sleep_ms(usb_timeout >= 100 ? usb_timeout : 250);
 	}
 }
 '''
@@ -299,15 +301,70 @@ def main() -> None:
             re.S,
         )
         if m2 and "Still waiting for DFU 05ac:" in m2.group(0):
-            if "claim=%s" in m2.group(0) and 'usb_check_cb == NULL ? "upload"' in m2.group(0):
-                print("skip wait_usb_handle (already checkm8-safe)")
+            if "sleep_ms(usb_timeout >= 100 ? usb_timeout : 250)" in m2.group(0):
+                print("skip wait_usb_handle (already checkm8-safe + backoff)")
             else:
                 t = t[: m2.start()] + WAIT_USB + t[m2.end() :]
-                print("refreshed wait_usb_handle (checkm8 no-claim)")
+                print("refreshed wait_usb_handle (post-trigger backoff)")
         else:
             raise SystemExit("wait_usb_handle (libusb) missing")
     else:
         t = t[: m.start()] + WAIT_USB + t[m.end() :]
+
+    # Serial descriptor reads need >> checkm8 race timeout (5ms).
+    if "if(usb_timeout < 500)" not in t:
+        old_serial = """static char *
+get_usb_serial_number(usb_handle_t *handle) {
+	transfer_ret_t transfer_ret;
+	uint8_t buf[UINT8_MAX];
+	char *str = NULL;
+	size_t i, sz;
+
+	if(send_usb_control_request(handle, 0x80, 6, 1U << 8U, 0, &device_descriptor, sizeof(device_descriptor), &transfer_ret) && transfer_ret.ret == USB_TRANSFER_OK && transfer_ret.sz == sizeof(device_descriptor) && send_usb_control_request(handle, 0x80, 6, (3U << 8U) | device_descriptor.i_serial_number, 0x409, buf, sizeof(buf), &transfer_ret) && transfer_ret.ret == USB_TRANSFER_OK && transfer_ret.sz == buf[0] && (sz = buf[0] / 2) != 0 && (str = malloc(sz)) != NULL) {
+		for(i = 0; i < sz; ++i) {
+			str[i] = (char)buf[2 * (i + 1)];
+		}
+		str[sz - 1] = '\\0';
+	}
+	return str;
+}"""
+        new_serial = """static char *
+get_usb_serial_number(usb_handle_t *handle) {
+	transfer_ret_t transfer_ret;
+	uint8_t buf[UINT8_MAX];
+	char *str = NULL;
+	size_t i, sz;
+	/* checkm8 stages use usb_timeout=5 for the race. String-descriptor reads after
+	 * re-enumeration need a real window — 5ms fails and the wait loop then hammers
+	 * open+fail at ~30Hz, which blocks Windows from finishing YOLO/WinUSB enum. */
+	unsigned saved_timeout = usb_timeout;
+	if(usb_timeout < 500) {
+		usb_timeout = 500;
+	}
+
+	if(send_usb_control_request(handle, 0x80, 6, 1U << 8U, 0, &device_descriptor, sizeof(device_descriptor), &transfer_ret) && transfer_ret.ret == USB_TRANSFER_OK && transfer_ret.sz == sizeof(device_descriptor) && send_usb_control_request(handle, 0x80, 6, (3U << 8U) | device_descriptor.i_serial_number, 0x409, buf, sizeof(buf), &transfer_ret) && transfer_ret.ret == USB_TRANSFER_OK && transfer_ret.sz == buf[0] && (sz = buf[0] / 2) != 0 && (str = malloc(sz)) != NULL) {
+		for(i = 0; i < sz; ++i) {
+			str[i] = (char)buf[2 * (i + 1)];
+		}
+		str[sz - 1] = '\\0';
+	}
+	usb_timeout = saved_timeout;
+	return str;
+}"""
+        if old_serial not in t:
+            raise SystemExit("get_usb_serial_number missing for timeout patch")
+        t = t.replace(old_serial, new_serial, 1)
+
+    # Rate-limit serial-fail log spam.
+    if "serial_fail_logs" not in t:
+        t = t.replace(
+            '\t\tLOG_ERROR("Failed to read DFU USB serial string descriptor");',
+            '''\t\tstatic unsigned serial_fail_logs;
+\t\tif((serial_fail_logs++ % 20) == 0) {
+\t\t\tLOG_ERROR("Failed to read DFU USB serial string descriptor (settling?)");
+\t\t}''',
+            1,
+        )
 
     # close_usb_handle: release interface before close (upload path claims).
     old_close = """static void
@@ -330,8 +387,8 @@ close_usb_handle(usb_handle_t *handle) {
             raise SystemExit("close_usb_handle missing for release patch")
         t = t.replace(old_close, new_close, 1)
 
-    # gaster_checkm8: post-trigger settle (prevent clean-DFU hammer after Stage 0).
-    if "just_triggered" not in t:
+    # gaster_checkm8: post-trigger park (no DFU reopen — host PnP owns YOLO).
+    if "TRIGGER_HANDOFF" not in t:
         m = re.search(
             r"static bool\ngaster_checkm8\(usb_handle_t \*handle\) \{.*?\n\treturn stage == STAGE_PWNED;\n\}\n",
             t,
@@ -395,12 +452,26 @@ gaster_checkm8(usb_handle_t *handle) {
 			reset_usb_handle(handle);
 			close_usb_handle(handle);
 			if(just_triggered) {
+				unsigned park;
 				/*
-				 * Proven success path: device stays absent ~7s then YOLO on WinUSB.
-				 * Give the trigger time to drop the bus before we accept another open.
+				 * Proven success path (session-180152): after trigger, openra1n must
+				 * NOT reopen DFU. Device re-enums YOLO on WinUSB; libusb_open IO-errors;
+				 * GUI detects YoloDfu and kills us for upload-only.
+				 *
+				 * Reopening (even once) after ~8–15s with unreadable serial both
+				 * blocks PnP and caused the GUI to abort before YOLO/retry.
+				 * Park and only probe if the host never handed off.
 				 */
-				LOG_INFO("Trigger sent — waiting for YOLO re-enumeration");
-				sleep_ms(1500);
+				LOG_INFO("Trigger sent — parking for host YOLO detection (not reopening DFU)");
+				LOG_INFO("TRIGGER_HANDOFF: waiting for GUI YoloDfu/WinUSB stop");
+				for(park = 0; park < 60; park++) {
+					sleep_ms(1000);
+					if((park % 10) == 9) {
+						LOG_INFO("Still parked for YOLO handoff (%us)", park + 1);
+					}
+				}
+				LOG_INFO("Park ended — probing DFU (clean=retry exploit, YOLO=done)");
+				/* Keep just_triggered so a clean-DFU open settles before Stage 1. */
 			}
 		} else {
 			stage = STAGE_PWNED;
@@ -412,8 +483,9 @@ gaster_checkm8(usb_handle_t *handle) {
 }
 '''
         t = t[: m.start()] + new_gaster + t[m.end() :]
+        print("applied/refreshed gaster_checkm8 (TRIGGER_HANDOFF park)")
     else:
-        print("skip gaster_checkm8 (already post-trigger settle)")
+        print("skip gaster_checkm8 (already TRIGGER_HANDOFF park)")
 
     # Promote key Pongo milestones to INFO so GUI captures them.
     t = t.replace('LOG_DEBUG("pongoOS sent, should be booting");',

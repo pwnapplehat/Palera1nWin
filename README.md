@@ -10,7 +10,7 @@ Production-grade **Windows GUI** for [palera1n](https://github.com/palera1n/pale
 
 - Fluent dark UI (WPF-UI 4.3, Acrylic backdrop, teal accent)
 - One-click jailbreak orchestrator: DFU helper → libusbK → two-phase openra1n (checkm8 → YOLO → libusbK → `--upload-only` Pongo 2.6.3) → WSL palera1n payloads
-- Hardened Windows `openra1n` (see `vendor/openra1n-win/`): no interface claim during checkm8, post-trigger YOLO wait, `--upload-only`, CPID/YOLO serial fixes
+- Hardened Windows `openra1n` (see `vendor/openra1n-win/`): no claim during checkm8, `TRIGGER_HANDOFF` park after trigger, `--upload-only`, CPID/YOLO serial fixes
 - Device live monitor (Normal / Recovery / DFU / YOLO / Pongo)
 - Driver assist for DFU `05AC:1227` (libusbK before/after checkm8). Watchdog is **paused** during openra1n and **does not** force libusbK onto Pongo `05AC:4141` (usbipd/WSL owns that handoff)
 - **Fix Windows Drivers** — one-click restore of default Apple drivers after jailbreak (removes libusbK/WinUSB so iTunes/Apple Devices can see the phone again)

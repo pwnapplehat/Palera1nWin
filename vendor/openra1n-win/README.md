@@ -15,7 +15,9 @@ Relative to stock [mineek/openra1n](https://github.com/mineek/openra1n):
 - **Do not claim interface 0 during checkm8** (stock never did; claiming +
   `libusb_reset_device` on Windows soft-resets DFU back to clean iBoot)
 - Claim only for the Pongo upload reopen; release on close
-- Post-trigger settle: wait for YOLO; if clean DFU returns, settle before retry
+- **`TRIGGER_HANDOFF`**: after checkm8 trigger, park without reopening DFU —
+  host PnP owns YOLO→WinUSB (reopening blocked enum / aborted handoff)
+- 500ms serial-descriptor timeout + backoff on rejected opens
 - Embedded PongoOS **2.6.3** (from palera1n resources)
 
 ## Rebuild (WSL + MinGW)

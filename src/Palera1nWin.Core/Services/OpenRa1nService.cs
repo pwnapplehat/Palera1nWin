@@ -125,6 +125,25 @@ public sealed class OpenRa1nService : IDisposable
 
         _monitor.PollNow();
         var afterPhase1 = FindDfuDevice();
+        // After releasing USB post-trigger, Windows may still be finishing YOLO enum.
+        if (afterPhase1 is null || afterPhase1.Mode is not (DeviceMode.YoloDfu or DeviceMode.PwnedDfu))
+        {
+            Emit("openra1n", "Waiting up to 30s for YOLO DFU after phase-1 handoff...");
+            var deadline = DateTimeOffset.UtcNow + TimeSpan.FromSeconds(30);
+            while (DateTimeOffset.UtcNow < deadline && !overallCts.IsCancellationRequested)
+            {
+                await Task.Delay(500, overallCts.Token).ConfigureAwait(false);
+                _monitor.PollNow();
+                afterPhase1 = FindDfuDevice();
+                if (afterPhase1 is not null &&
+                    afterPhase1.Mode is DeviceMode.YoloDfu or DeviceMode.PwnedDfu)
+                {
+                    Emit("openra1n", $"YOLO/Pwned DFU appeared after handoff ({afterPhase1.Mode}).");
+                    break;
+                }
+            }
+        }
+
         if (afterPhase1 is null || afterPhase1.Mode is not (DeviceMode.YoloDfu or DeviceMode.PwnedDfu))
         {
             Emit(
@@ -199,6 +218,8 @@ public sealed class OpenRa1nService : IDisposable
         DateTimeOffset? yoloStableSince = null;
         var stoppedForPhase2 = false;
         var sawLibusbIoError = false;
+        var sawTriggerSent = false;
+        DateTimeOffset? postTriggerSerialFailSince = null;
 
         var runTask = ProcessRunner.RunAsync(
             executable,
@@ -215,6 +236,17 @@ public sealed class OpenRa1nService : IDisposable
                     sawLibusbIoError = true;
                 }
 
+                if (line.Contains("Trigger sent", StringComparison.OrdinalIgnoreCase))
+                {
+                    sawTriggerSent = true;
+                }
+
+                if (sawTriggerSent &&
+                    line.Contains("Failed to read DFU USB serial", StringComparison.OrdinalIgnoreCase))
+                {
+                    postTriggerSerialFailSince ??= DateTimeOffset.UtcNow;
+                }
+
                 if (LooksLikePongoUploadFinished(line))
                 {
                     uploadFinished = true;
@@ -228,6 +260,17 @@ public sealed class OpenRa1nService : IDisposable
                     line.Contains("LIBUSB_ERROR_IO", StringComparison.OrdinalIgnoreCase))
                 {
                     sawLibusbIoError = true;
+                }
+
+                if (line.Contains("Trigger sent", StringComparison.OrdinalIgnoreCase))
+                {
+                    sawTriggerSent = true;
+                }
+
+                if (sawTriggerSent &&
+                    line.Contains("Failed to read DFU USB serial", StringComparison.OrdinalIgnoreCase))
+                {
+                    postTriggerSerialFailSince ??= DateTimeOffset.UtcNow;
                 }
 
                 if (LooksLikePongoUploadFinished(line))
@@ -296,6 +339,10 @@ public sealed class OpenRa1nService : IDisposable
                     yoloStableSince = null;
                 }
             }
+
+            // Do NOT kill openra1n on post-trigger serial-read failures.
+            // openra1n parks without reopening after Trigger (TRIGGER_HANDOFF);
+            // killing at 3s aborted before YOLO PnP or clean-DFU retry (session-193020).
 
             // Stuck: no stdout. Phase 1 with YOLO → hand off to upload-only.
             // Phase 2 with YOLO on WinUSB/libusbK → keep waiting (overall timeout bounds us).

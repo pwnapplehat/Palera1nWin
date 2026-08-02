@@ -269,7 +269,7 @@ wait_usb_handle(usb_handle_t *handle, usb_check_cb_t usb_check_cb, void *arg) {
 				return true;
 			}
 
-			if ((attempts % 400) == 0) {
+			if ((attempts % 50) == 0) {
 				LOG_ERROR("DFU device opened but check callback rejected it (bad serial/cpid?)");
 			}
 			libusb_close(handle->device);
@@ -277,7 +277,9 @@ wait_usb_handle(usb_handle_t *handle, usb_check_cb_t usb_check_cb, void *arg) {
 		}
 
 		attempts++;
-		sleep_ms(usb_timeout ? usb_timeout : 5);
+		/* Rejected opens (unreadable serial after re-enum) must not spin at usb_timeout=5.
+		 * Hammering blocks Windows PnP from completing YOLO → WinUSB. */
+		sleep_ms(usb_timeout >= 100 ? usb_timeout : 250);
 	}
 }
 
@@ -562,6 +564,13 @@ get_usb_serial_number(usb_handle_t *handle) {
 	uint8_t buf[UINT8_MAX];
 	char *str = NULL;
 	size_t i, sz;
+	/* checkm8 stages use usb_timeout=5 for the race. String-descriptor reads after
+	 * re-enumeration need a real window — 5ms fails and the wait loop then hammers
+	 * open+fail at ~30Hz, which blocks Windows from finishing YOLO/WinUSB enum. */
+	unsigned saved_timeout = usb_timeout;
+	if(usb_timeout < 500) {
+		usb_timeout = 500;
+	}
 
 	if(send_usb_control_request(handle, 0x80, 6, 1U << 8U, 0, &device_descriptor, sizeof(device_descriptor), &transfer_ret) && transfer_ret.ret == USB_TRANSFER_OK && transfer_ret.sz == sizeof(device_descriptor) && send_usb_control_request(handle, 0x80, 6, (3U << 8U) | device_descriptor.i_serial_number, 0x409, buf, sizeof(buf), &transfer_ret) && transfer_ret.ret == USB_TRANSFER_OK && transfer_ret.sz == buf[0] && (sz = buf[0] / 2) != 0 && (str = malloc(sz)) != NULL) {
 		for(i = 0; i < sz; ++i) {
@@ -569,6 +578,7 @@ get_usb_serial_number(usb_handle_t *handle) {
 		}
 		str[sz - 1] = '\0';
 	}
+	usb_timeout = saved_timeout;
 	return str;
 }
 
@@ -905,7 +915,10 @@ checkm8_check_usb_device(usb_handle_t *handle, void *pwned) {
 		}
 		free(usb_serial_num);
 	} else {
-		LOG_ERROR("Failed to read DFU USB serial string descriptor");
+		static unsigned serial_fail_logs;
+		if((serial_fail_logs++ % 20) == 0) {
+			LOG_ERROR("Failed to read DFU USB serial string descriptor (settling?)");
+		}
 	}
 	return ret;
 }
@@ -1218,12 +1231,26 @@ gaster_checkm8(usb_handle_t *handle) {
 			reset_usb_handle(handle);
 			close_usb_handle(handle);
 			if(just_triggered) {
+				unsigned park;
 				/*
-				 * Proven success path: device stays absent ~7s then YOLO on WinUSB.
-				 * Give the trigger time to drop the bus before we accept another open.
+				 * Proven success path (session-180152): after trigger, openra1n must
+				 * NOT reopen DFU. Device re-enums YOLO on WinUSB; libusb_open IO-errors;
+				 * GUI detects YoloDfu and kills us for upload-only.
+				 *
+				 * Reopening (even once) after ~8–15s with unreadable serial both
+				 * blocks PnP and caused the GUI to abort before YOLO/retry.
+				 * Park and only probe if the host never handed off.
 				 */
-				LOG_INFO("Trigger sent — waiting for YOLO re-enumeration");
-				sleep_ms(1500);
+				LOG_INFO("Trigger sent — parking for host YOLO detection (not reopening DFU)");
+				LOG_INFO("TRIGGER_HANDOFF: waiting for GUI YoloDfu/WinUSB stop");
+				for(park = 0; park < 60; park++) {
+					sleep_ms(1000);
+					if((park % 10) == 9) {
+						LOG_INFO("Still parked for YOLO handoff (%us)", park + 1);
+					}
+				}
+				LOG_INFO("Park ended — probing DFU (clean=retry exploit, YOLO=done)");
+				/* Keep just_triggered so a clean-DFU open settles before Stage 1. */
 			}
 		} else {
 			stage = STAGE_PWNED;
