@@ -264,6 +264,9 @@ public sealed class OpenRa1nService : IDisposable
             }
 
             // Stuck: no stdout. On phase 1 with YOLO present, treat as rebind signal.
+            // Phase 2 upload is often silent (fully buffered stdout / long USB xfer);
+            // if YOLO|PWND is already on libusbK, keep waiting for 05AC:4141 — overall
+            // timeout still bounds the attempt.
             if (!runTask.IsCompleted &&
                 DateTimeOffset.UtcNow - lastOutputTime > _stuckTimeout)
             {
@@ -281,6 +284,25 @@ public sealed class OpenRa1nService : IDisposable
                     stoppedForRebind = true;
                     linkedCts.Cancel();
                     break;
+                }
+
+                if (allowStartOnYolo &&
+                    stuckDevice is not null &&
+                    stuckDevice.Mode is DeviceMode.YoloDfu or DeviceMode.PwnedDfu)
+                {
+                    var stuckSvc = DriverInstaller.ResolveServiceName(stuckDevice.DeviceId)
+                                   ?? DriverInstaller.DetectService(stuckDevice)
+                                   ?? stuckDevice.Service;
+                    if (DriverInstaller.IsLibusbKService(stuckSvc))
+                    {
+                        Emit(
+                            "openra1n",
+                            $"[{phaseLabel}] No openra1n stdout for {(int)_stuckTimeout.TotalSeconds}s, " +
+                            $"but {stuckDevice.Mode}+libusbK is present — waiting for Pongo " +
+                            "(upload may be silent; overall timeout still applies).");
+                        lastOutputTime = DateTimeOffset.UtcNow;
+                        continue;
+                    }
                 }
 
                 Emit(
