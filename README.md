@@ -9,9 +9,9 @@ Production-grade **Windows GUI** for [palera1n](https://github.com/palera1n/pale
 ## Features
 
 - Fluent dark UI (WPF-UI 4.3, Acrylic backdrop, teal accent)
-- One-click jailbreak orchestrator: DFU helper → libusbK → openra1n (Pongo 2.6.3) → palera1n payloads
+- One-click jailbreak orchestrator: DFU helper → libusbK → two-phase openra1n (checkm8 → YOLO → libusbK → `--upload-only` Pongo 2.6.3) → WSL palera1n payloads
 - Device live monitor (Normal / Recovery / DFU / YOLO / Pongo)
-- Driver assist for `05AC:1227` / `1281` / `4141` (libusbK before openra1n; watchdog **paused** during the exploit so mid-YOLO `wdi-simple` cannot ACCESS_VIOLATION openra1n)
+- Driver assist for DFU `05AC:1227` (libusbK before/after checkm8). Watchdog is **paused** during openra1n and **does not** force libusbK onto Pongo `05AC:4141` (usbipd/WSL owns that handoff)
 - **Fix Windows Drivers** — one-click restore of default Apple drivers after jailbreak (removes libusbK/WinUSB so iTunes/Apple Devices can see the phone again)
 - **UsbDk uninstall** — one-click removal of the conflicting UsbDk filter driver
 - Fetch / select palera1n versions from GitHub Releases (including prereleases such as **v3.0.0-beta**)

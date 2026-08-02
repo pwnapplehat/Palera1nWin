@@ -52,7 +52,8 @@ public sealed class OpenRa1nService : IDisposable
         _postUploadGrace = postUploadGrace ?? TimeSpan.FromSeconds(90);
         _stuckTimeout = stuckTimeout ?? TimeSpan.FromSeconds(60);
         // How long YOLO must sit on a host-usable driver before we stop for upload-only.
-        _yoloStableGrace = yoloStableGrace ?? TimeSpan.FromSeconds(8);
+        // WinUSB after checkm8 cannot be opened by libusb (IO error) — hand off promptly.
+        _yoloStableGrace = yoloStableGrace ?? TimeSpan.FromSeconds(5);
     }
 
     public event EventHandler<LogLine>? LogReceived;
@@ -197,6 +198,7 @@ public sealed class OpenRa1nService : IDisposable
         var lastStageLog = DateTimeOffset.MinValue;
         DateTimeOffset? yoloStableSince = null;
         var stoppedForPhase2 = false;
+        var sawLibusbIoError = false;
 
         var runTask = ProcessRunner.RunAsync(
             executable,
@@ -207,6 +209,12 @@ public sealed class OpenRa1nService : IDisposable
             {
                 lastOutputTime = DateTimeOffset.UtcNow;
                 Emit("openra1n", $"[{phaseLabel}] {line}");
+                if (line.Contains("Input/Output Error", StringComparison.OrdinalIgnoreCase) ||
+                    line.Contains("LIBUSB_ERROR_IO", StringComparison.OrdinalIgnoreCase))
+                {
+                    sawLibusbIoError = true;
+                }
+
                 if (LooksLikePongoUploadFinished(line))
                 {
                     uploadFinished = true;
@@ -216,6 +224,12 @@ public sealed class OpenRa1nService : IDisposable
             {
                 lastOutputTime = DateTimeOffset.UtcNow;
                 Emit("openra1n", $"[{phaseLabel}] {line}", isError: true);
+                if (line.Contains("Input/Output Error", StringComparison.OrdinalIgnoreCase) ||
+                    line.Contains("LIBUSB_ERROR_IO", StringComparison.OrdinalIgnoreCase))
+                {
+                    sawLibusbIoError = true;
+                }
+
                 if (LooksLikePongoUploadFinished(line))
                 {
                     uploadFinished = true;
@@ -259,12 +273,19 @@ public sealed class OpenRa1nService : IDisposable
                 else if (IsHostUsableAppleDriver(svc))
                 {
                     yoloStableSince ??= DateTimeOffset.UtcNow;
-                    if (DateTimeOffset.UtcNow - yoloStableSince >= _yoloStableGrace)
+                    // After checkm8, YOLO on WinUSB often cannot be reopened (IO error).
+                    // Hand off as soon as we see that — no need to wait the full grace.
+                    var grace = sawLibusbIoError && DriverInstaller.IsWinUsbService(svc)
+                        ? TimeSpan.FromSeconds(2)
+                        : _yoloStableGrace;
+                    if (DateTimeOffset.UtcNow - yoloStableSince >= grace)
                     {
                         Emit(
                             "openra1n",
                             $"[{phaseLabel}] YOLO DFU stable on {svc ?? "host-driver"} for " +
-                            $"{(int)_yoloStableGrace.TotalSeconds}s — stopping for upload-only phase.");
+                            $"{(int)grace.TotalSeconds}s" +
+                            (sawLibusbIoError ? " (libusb IO error — expected on WinUSB)" : string.Empty) +
+                            " — stopping for upload-only phase.");
                         stoppedForPhase2 = true;
                         linkedCts.Cancel();
                         break;

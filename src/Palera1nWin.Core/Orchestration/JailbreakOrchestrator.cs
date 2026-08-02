@@ -195,7 +195,11 @@ public sealed class JailbreakOrchestrator : IDisposable
                     var pongoReached = await _openRa1nService.RunUntilPongoAsync(toolchain, cancellationToken)
                         .ConfigureAwait(false);
 
-                    driverWatch.IsPaused = false;
+                    // Stop host-driver fighting BEFORE the WSL payload phase. Pongo must stay
+                    // attachable via usbipd (VBoxUSB/Shared is OK). Forcing libusbK on 05AC:4141
+                    // costs ~30-60s and delays palera1n "Waiting for devices".
+                    driverWatch.IsPaused = true;
+                    driverWatch.Stop();
 
                     if (!pongoReached)
                     {
@@ -206,18 +210,17 @@ public sealed class JailbreakOrchestrator : IDisposable
                         return JailbreakStage.Failed;
                     }
 
-                    Report(JailbreakStage.EnsuringPongoDriver, "Ensuring PongoOS driver...", 60);
-                    var pongoReady = await EnsureModeDriverAsync(
-                        DeviceMode.Pongo,
-                        0x4141,
-                        cancellationToken,
-                        allowWinUsb: true).ConfigureAwait(false);
-
-                    if (!pongoReady)
+                    Report(
+                        JailbreakStage.EnsuringPongoDriver,
+                        "PongoOS present — skipping host libusbK (WSL/usbipd will own the device)...",
+                        60);
+                    ForwardLog(this, new LogLine
                     {
-                        Fail("PongoOS driver is not ready.");
-                        return JailbreakStage.Failed;
-                    }
+                        Source = "orchestrator",
+                        Message =
+                            "PongoOS (05AC:4141) ready for WSL handoff. " +
+                            "Not installing host libusbK on Pongo — palera1n talks over usbipd.",
+                    });
                 }
                 finally
                 {
@@ -229,35 +232,17 @@ public sealed class JailbreakOrchestrator : IDisposable
             else
             {
                 Report(JailbreakStage.RunningOpenRa1n, "PongoOS already present - skipping openra1n.", 40);
-                UsbipdService.KillLeftoverUsbBridges();
-                if (_usbipdService.IsAvailable)
+                // Do NOT ReleaseAppleToHost / force libusbK here — the next step attaches via usbipd.
+                Report(
+                    JailbreakStage.EnsuringPongoDriver,
+                    "PongoOS already present — preparing WSL handoff (no host libusbK)...",
+                    60);
+                ForwardLog(this, new LogLine
                 {
-                    _usbipdService.ReleaseAppleToHost();
-                }
-
-                Report(JailbreakStage.EnsuringPongoDriver, "Ensuring PongoOS driver...", 60);
-                using var pongoWatch = new LibusbKWatchdog(_monitor, _settings);
-                pongoWatch.LogReceived += ForwardLog;
-                pongoWatch.Start();
-                try
-                {
-                    var pongoReady = await EnsureModeDriverAsync(
-                        DeviceMode.Pongo,
-                        0x4141,
-                        cancellationToken,
-                        allowWinUsb: true).ConfigureAwait(false);
-
-                    if (!pongoReady)
-                    {
-                        Fail("PongoOS driver is not ready.");
-                        return JailbreakStage.Failed;
-                    }
-                }
-                finally
-                {
-                    pongoWatch.LogReceived -= ForwardLog;
-                    pongoWatch.Stop();
-                }
+                    Source = "orchestrator",
+                    Message =
+                        "Skipping Pongo host-driver install. usbipd attach in palera1n.cmd owns 05AC:4141 for WSL.",
+                });
             }
 
             Report(JailbreakStage.RunningPalera1n, "Running palera1n payloads...", 75);

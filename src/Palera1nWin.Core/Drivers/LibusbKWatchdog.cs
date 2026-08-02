@@ -189,6 +189,14 @@ public sealed class LibusbKWatchdog : IDisposable
                     $"PID 0x{device.ProductId:X4} driver={service ?? "(none)"} mode={device.Mode}");
             }
 
+            // CRITICAL: never yank Pongo (05AC:4141) toward libusbK while the jailbreak
+            // payload phase is about to usbipd-attach it into WSL. VBoxUSB/Shared is expected.
+            // Empty/WinUSB on 4141 is also fine — palera1n.cmd will bind+attach.
+            if (device.ProductId == 0x4141)
+            {
+                continue;
+            }
+
             if (DriverInstaller.IsLibusbKService(service))
             {
                 continue;
