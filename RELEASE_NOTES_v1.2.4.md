@@ -45,3 +45,13 @@ checkm8 → YOLO → PongoOS pipeline as jailbreak, then runs mode-aware
 User data is retained. Upstream palera1n notes that some jailbreak files can
 remain and deleted jailbreak app icons may stay in the icon cache temporarily;
 reboot once if stale icons remain.
+
+## Artifact
+
+- File: `Palera1nWin-win-x64.zip` (83.6 MB)
+- SHA256: `A0DCA7402E7317277F743E61F8D80EC46EA837CAD840C8587D826C18F6DC5CD0`
+- Bundled `openra1n.exe` SHA256: `CC772529256599F4EB60DA52F73463EA463BC0E20E3B93002B75F4B579927A73`
+- Bundled `palera1n.ps1` SHA256: `E7E83B578242651263CC69D89B200772E628EDCE4231DB9DFD446AF26025E6D1`
+- Executable ProductVersion: `1.2.4+5e883920f502ad13489f6f83081066c473111e84`
+- Source release commit: `5e883920f502ad13489f6f83081066c473111e84`
+- Authenticode: unsigned; verify the published SHA256 before running
