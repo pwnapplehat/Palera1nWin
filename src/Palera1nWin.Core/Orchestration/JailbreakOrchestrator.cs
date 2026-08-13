@@ -53,6 +53,7 @@ public sealed class JailbreakOrchestrator : IDisposable
 
     public async Task<JailbreakStage> RunAsync(CancellationToken cancellationToken = default)
     {
+        var cleanupRequired = false;
         try
         {
             Report(JailbreakStage.Validating, "Validating toolchain and settings...", 0);
@@ -74,178 +75,6 @@ public sealed class JailbreakOrchestrator : IDisposable
             Report(JailbreakStage.StoppingAmds, "Stopping Apple Mobile Device Service...", 10);
             await StopAmdsIfPresentAsync(toolchain, cancellationToken).ConfigureAwait(false);
 
-            if (_usbipdService.DetectsUsbDkConflict())
-            {
-                ForwardLog(this, new LogLine
-                {
-                    Source = "orchestrator",
-                    Message =
-                        "UsbDk filter is installed — NOT required for jailbreak and conflicts with usbipd. " +
-                        "Original success used libusbK only. Prefer uninstalling UsbDk; binds use --force meanwhile.",
-                    IsError = false,
-                });
-            }
-
-            // Do NOT detach usbipd before DFU helper - palera1n -D needs the phone inside WSL.
-            Report(JailbreakStage.EnsuringDfuDriver, "Waiting for Apple DFU (05AC:1227)...", 20);
-            var alreadyPongo = IsPongoPresent();
-            if (!alreadyPongo)
-            {
-                var inDfu = await WaitForDfuAsync(toolchain, cancellationToken).ConfigureAwait(false);
-                if (!inDfu)
-                {
-                    Fail("Device never entered DFU. Unplug/replug, then retry. Use Device tab to confirm mode.");
-                    return JailbreakStage.Failed;
-                }
-
-                // Host must own DFU for openra1n. Detach alone leaves VBoxUSB stub bound —
-                // openra1n then ACCESS_VIOLATIONs after YOLO. Unbind + kill leftover bridges.
-                Report(JailbreakStage.DetachingUsbipd, "Handing DFU back to Windows for openra1n...", 22);
-                UsbipdService.KillLeftoverUsbBridges();
-                if (_usbipdService.IsAvailable)
-                {
-                    var release = _usbipdService.ReleaseAppleToHost();
-                    if (!string.IsNullOrWhiteSpace(release.Message))
-                    {
-                        ForwardLog(this, new LogLine
-                        {
-                            Source = "usbipd",
-                            Message = release.Message.Trim(),
-                            IsError = !release.Succeeded,
-                        });
-                    }
-
-                    if (!release.Succeeded)
-                    {
-                        Fail(release.Message);
-                        return JailbreakStage.Failed;
-                    }
-                }
-
-                // Re-enumeration after unbind; stub must leave before libusbK/openra1n.
-                await Task.Delay(2500, cancellationToken).ConfigureAwait(false);
-
-                // Step 1: Install libusbK FIRST (no watchdog running — avoids two wdi-simple
-                // instances clashing, which causes the orchestrator to give up while the
-                // watchdog succeeds 1s later).
-                Report(JailbreakStage.EnsuringDfuDriver, "Ensuring DFU libusbK driver...", 25);
-                var dfuReady = await EnsureModeDriverAsync(
-                    DeviceMode.Dfu,
-                    0x1227,
-                    cancellationToken).ConfigureAwait(false);
-
-                if (!dfuReady)
-                {
-                    Fail(
-                        "DFU libusbK driver is not ready (must not be VBoxUSB/usbipd stub). " +
-                        "In Zadig: Apple DFU -> libusbK -> Replace Driver, wait for SUCCESS.");
-                    return JailbreakStage.Failed;
-                }
-
-                // Final host-driver gate before openra1n (reject VBoxUSB even if prior check raced).
-                _monitor.PollNow();
-                var dfuDevice = _monitor.ScanDevices()
-                    .FirstOrDefault(d => d.IsPresent && d.ProductId == 0x1227 && d.Mode is not DeviceMode.Busy);
-                var dfuService = dfuDevice is null ? null : DriverInstaller.DetectService(dfuDevice);
-                if (dfuDevice is null)
-                {
-                    Fail("DFU disappeared after driver setup. Re-enter DFU and retry.");
-                    return JailbreakStage.Failed;
-                }
-
-                if (DriverInstaller.IsUsbipdStubService(dfuService) ||
-                    !DriverInstaller.IsLibusbKService(dfuService))
-                {
-                    Fail(
-                        $"Refusing openra1n: DFU service is '{dfuService ?? "unknown"}' " +
-                        "(need libusbK, not VBoxUSB/usbipd).");
-                    return JailbreakStage.Failed;
-                }
-
-                ForwardLog(this, new LogLine
-                {
-                    Source = "orchestrator",
-                    Message = $"DFU host driver OK: {dfuService} (mode={dfuDevice.Mode})",
-                });
-
-                // Step 2: Start the watchdog for post-openra1n / Pongo flips only.
-                // During checkm8, openra1n holds USB handles across YOLO re-enumeration;
-                // mid-flight wdi-simple under that process causes ACCESS_VIOLATION
-                // (confirmed in user logs: YoloDfu→WINUSB → Re-applying libusbK → AV ~2s later).
-                using var driverWatch = new LibusbKWatchdog(_monitor, _settings)
-                {
-                    ProtectCheckm8Stage = true,
-                };
-                driverWatch.LogReceived += ForwardLog;
-                driverWatch.Start();
-                try
-                {
-                    Report(JailbreakStage.RunningOpenRa1n, "Running openra1n until PongoOS...", 40);
-
-                    // Soft-pause as well so even clean-DFU flips aren't "fixed" mid-run.
-                    driverWatch.IsPaused = true;
-                    ForwardLog(this, new LogLine
-                    {
-                        Source = "orchestrator",
-                        Message =
-                            "libusbK watchdog paused during openra1n. Two-phase: checkm8 → stop on stable YOLO → " +
-                            "libusbK rebind → openra1n --upload-only (Pongo).",
-                    });
-
-                    var pongoReached = await _openRa1nService.RunUntilPongoAsync(toolchain, cancellationToken)
-                        .ConfigureAwait(false);
-
-                    // Stop host-driver fighting BEFORE the WSL payload phase. Pongo must stay
-                    // attachable via usbipd (VBoxUSB/Shared is OK). Forcing libusbK on 05AC:4141
-                    // costs ~30-60s and delays palera1n "Waiting for devices".
-                    driverWatch.IsPaused = true;
-                    driverWatch.Stop();
-
-                    if (!pongoReached)
-                    {
-                        Fail(
-                            "PongoOS USB (05AC:4141) not seen in time after openra1n. " +
-                            "If Device tab already shows PongoOS, just Start Jailbreak again — it will skip openra1n. " +
-                            "If openra1n ACCESS_VIOLATIONed, force-reboot to clean DFU (no YOLO) and retry.");
-                        return JailbreakStage.Failed;
-                    }
-
-                    Report(
-                        JailbreakStage.EnsuringPongoDriver,
-                        "PongoOS present — skipping host libusbK (WSL/usbipd will own the device)...",
-                        60);
-                    ForwardLog(this, new LogLine
-                    {
-                        Source = "orchestrator",
-                        Message =
-                            "PongoOS (05AC:4141) ready for WSL handoff. " +
-                            "Not installing host libusbK on Pongo — palera1n talks over usbipd.",
-                    });
-                }
-                finally
-                {
-                    driverWatch.IsPaused = false;
-                    driverWatch.LogReceived -= ForwardLog;
-                    driverWatch.Stop();
-                }
-            }
-            else
-            {
-                Report(JailbreakStage.RunningOpenRa1n, "PongoOS already present - skipping openra1n.", 40);
-                // Do NOT ReleaseAppleToHost / force libusbK here — the next step attaches via usbipd.
-                Report(
-                    JailbreakStage.EnsuringPongoDriver,
-                    "PongoOS already present — preparing WSL handoff (no host libusbK)...",
-                    60);
-                ForwardLog(this, new LogLine
-                {
-                    Source = "orchestrator",
-                    Message =
-                        "Skipping Pongo host-driver install. usbipd attach in palera1n.cmd owns 05AC:4141 for WSL.",
-                });
-            }
-
-            Report(JailbreakStage.RunningPalera1n, "Running palera1n payloads...", 75);
             string? installedBanner = null;
             try
             {
@@ -268,17 +97,15 @@ public sealed class JailbreakOrchestrator : IDisposable
                 });
             }
 
-            var exitCode = await _palera1nHostService.RunPalera1nAsync(toolchain, options, cancellationToken)
-                .ConfigureAwait(false);
-
-            if (exitCode != 0)
-            {
-                Fail($"palera1n exited with code {exitCode}.");
-                return JailbreakStage.Failed;
-            }
-
-            Report(JailbreakStage.Completed, "Jailbreak flow completed.", 100);
-            return JailbreakStage.Completed;
+            cleanupRequired = true;
+            return await RunPongoOperationWithRetryAsync(
+                toolchain,
+                runningMessage: "Running palera1n payloads...",
+                runningPercent: 75,
+                failureLabel: "palera1n",
+                completionMessage: "Jailbreak flow completed.",
+                operation: token => _palera1nHostService.RunPalera1nAsync(toolchain, options, token),
+                cancellationToken).ConfigureAwait(false);
         }
         catch (OperationCanceledException)
         {
@@ -289,6 +116,352 @@ public sealed class JailbreakOrchestrator : IDisposable
         {
             Fail(ex.Message);
             return JailbreakStage.Failed;
+        }
+        finally
+        {
+            if (cleanupRequired)
+            {
+                CleanupUsbHandoff();
+            }
+        }
+    }
+
+    /// <summary>
+    /// Runs <c>palera1n --force-revert</c> to uninstall the jailbreak while keeping
+    /// user data. Reuses the exact same DFU→native-openra1n→PongoOS pipeline as a
+    /// normal jailbreak (<see cref="PrepareDeviceForWslHandoffAsync"/>) before
+    /// handing off to WSL.
+    ///
+    /// Confirmed at runtime: running real palera1n's bundled checkra1n checkm8
+    /// directly over usbipd/WSL (no native pre-pwn) fails the UaF race
+    /// ("heuristic strategy failed" → USB reset → async transfer error, looping
+    /// forever) — the exact class of USB-timing failure this whole toolchain
+    /// exists to avoid for the main jailbreak flow. Once PongoOS is already
+    /// live on the device (delivered by openra1n on the Windows host), palera1n
+    /// skips its own checkm8/DFU stage entirely and proceeds straight to the
+    /// ramdisk/cleanup stage. If the handoff is lost, the host service rejects
+    /// palera1n's stock-checkra1n fallback and this orchestrator retries the
+    /// native Pongo pipeline once.
+    /// </summary>
+    public async Task<JailbreakStage> RunForceRevertAsync(bool rootless, CancellationToken cancellationToken = default)
+    {
+        var cleanupRequired = false;
+        try
+        {
+            Report(JailbreakStage.Validating, "Validating toolchain for jailbreak revert...", 0);
+
+            _settings.Clamp();
+            var toolchain = Paths.ResolveToolchainRoot(_settings.ToolchainRoot);
+            if (toolchain is null)
+            {
+                Fail("Toolchain root is missing or invalid.");
+                return JailbreakStage.Failed;
+            }
+
+            if (!Paths.ValidateToolchain(toolchain, out var missing))
+            {
+                Fail($"Missing toolchain files: {string.Join(", ", missing)}");
+                return JailbreakStage.Failed;
+            }
+
+            Report(JailbreakStage.StoppingAmds, "Stopping Apple Mobile Device Service...", 10);
+            await StopAmdsIfPresentAsync(toolchain, cancellationToken).ConfigureAwait(false);
+
+            string? installedBanner = null;
+            try
+            {
+                installedBanner = await new WslProvisionService(_settings.WslDistro)
+                    .GetInstalledVersionAsync(cancellationToken: cancellationToken)
+                    .ConfigureAwait(false);
+            }
+            catch
+            {
+                // Best effort — fall back to SelectedReleaseTag alone.
+            }
+
+            var generation = Palera1nCliCompat.Resolve(_settings.SelectedReleaseTag, installedBanner);
+            cleanupRequired = true;
+            return await RunPongoOperationWithRetryAsync(
+                toolchain,
+                runningMessage: rootless
+                    ? "Reverting rootless jailbreak (--force-revert -l)..."
+                    : "Reverting rootful jailbreak (--force-revert -f)...",
+                runningPercent: 80,
+                failureLabel: "palera1n --force-revert",
+                completionMessage: "Jailbreak revert completed. Reboot if stale jailbreak icons remain.",
+                operation: token => _palera1nHostService.RunForceRevertAsync(
+                    toolchain,
+                    rootless,
+                    generation,
+                    _settings.WslDistro,
+                    token),
+                cancellationToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            Report(JailbreakStage.Cancelled, "Revert cancelled.", 100);
+            return JailbreakStage.Cancelled;
+        }
+        catch (Exception ex)
+        {
+            Fail(ex.Message);
+            return JailbreakStage.Failed;
+        }
+        finally
+        {
+            if (cleanupRequired)
+            {
+                CleanupUsbHandoff();
+            }
+        }
+    }
+
+    /// <summary>
+    /// Runs a Pongo-dependent palera1n operation with one bounded native
+    /// re-handoff attempt. Both jailbreak and force-revert use this policy, so
+    /// neither can fall back to stock checkra1n over WSL.
+    /// </summary>
+    private async Task<JailbreakStage> RunPongoOperationWithRetryAsync(
+        string toolchain,
+        string runningMessage,
+        int runningPercent,
+        string failureLabel,
+        string completionMessage,
+        Func<CancellationToken, Task<Palera1nPayloadRunResult>> operation,
+        CancellationToken cancellationToken)
+    {
+        const int maxPongoHandoffAttempts = 2;
+        for (var attempt = 1; attempt <= maxPongoHandoffAttempts; attempt++)
+        {
+            if (attempt > 1)
+            {
+                Report(
+                    JailbreakStage.EnsuringDfuDriver,
+                    $"Retrying native PongoOS handoff ({attempt}/{maxPongoHandoffAttempts})...",
+                    20);
+            }
+
+            var prepared = await PrepareDeviceForWslHandoffAsync(toolchain, cancellationToken)
+                .ConfigureAwait(false);
+            if (!prepared)
+            {
+                return JailbreakStage.Failed;
+            }
+
+            Report(JailbreakStage.RunningPalera1n, runningMessage, runningPercent);
+            var result = await operation(cancellationToken).ConfigureAwait(false);
+            if (result.Succeeded)
+            {
+                Report(JailbreakStage.Completed, completionMessage, 100);
+                return JailbreakStage.Completed;
+            }
+
+            if (!result.PongoHandoffLost)
+            {
+                Fail($"{failureLabel} exited with code {result.ExitCode}.");
+                return JailbreakStage.Failed;
+            }
+
+            CleanupUsbHandoff();
+            if (attempt < maxPongoHandoffAttempts)
+            {
+                ForwardLog(this, new LogLine
+                {
+                    Source = "orchestrator",
+                    Message =
+                        "PongoOS disappeared during USB/IP attach. Retrying through native openra1n; " +
+                        "stock checkra1n over WSL was not allowed to run.",
+                    IsError = true,
+                });
+            }
+        }
+
+        Fail(
+            $"PongoOS handoff was lost {maxPongoHandoffAttempts} times. " +
+            "Use a direct USB-A port, avoid hubs, and retry; stock checkra1n over WSL was not run.");
+        return JailbreakStage.Failed;
+    }
+
+    /// <summary>
+    /// Shared by <see cref="RunAsync"/> and <see cref="RunForceRevertAsync"/>:
+    /// gets the device from its current mode to a live PongoOS (05AC:4141),
+    /// using native Windows openra1n for checkm8 (never real checkra1n over
+    /// usbipd/WSL — that races fail on Windows/usbipd USB timing). Returns
+    /// false (after calling <see cref="Fail"/>) if the device never reaches
+    /// PongoOS.
+    /// </summary>
+    private async Task<bool> PrepareDeviceForWslHandoffAsync(string toolchain, CancellationToken cancellationToken)
+    {
+        if (_usbipdService.DetectsUsbDkConflict())
+        {
+            ForwardLog(this, new LogLine
+            {
+                Source = "orchestrator",
+                Message =
+                    "UsbDk filter is installed — NOT required for jailbreak and conflicts with usbipd. " +
+                    "Original success used libusbK only. Prefer uninstalling UsbDk; binds use --force meanwhile.",
+                IsError = false,
+            });
+        }
+
+        // Do NOT detach usbipd before DFU helper - palera1n -D needs the phone inside WSL.
+        Report(JailbreakStage.EnsuringDfuDriver, "Waiting for Apple DFU (05AC:1227)...", 20);
+        var alreadyPongo = IsPongoPresent();
+        if (alreadyPongo)
+        {
+            Report(JailbreakStage.RunningOpenRa1n, "PongoOS already present - skipping openra1n.", 40);
+            // Do NOT ReleaseAppleToHost / force libusbK here — the next step attaches via usbipd.
+            Report(
+                JailbreakStage.EnsuringPongoDriver,
+                "PongoOS already present — preparing WSL handoff (no host libusbK)...",
+                60);
+            ForwardLog(this, new LogLine
+            {
+                Source = "orchestrator",
+                Message =
+                    "Skipping Pongo host-driver install. usbipd attach in palera1n.cmd owns 05AC:4141 for WSL.",
+            });
+            return true;
+        }
+
+        var inDfu = await WaitForDfuAsync(toolchain, cancellationToken).ConfigureAwait(false);
+        if (!inDfu)
+        {
+            Fail("Device never entered DFU. Unplug/replug, then retry. Use Device tab to confirm mode.");
+            return false;
+        }
+
+        // Host must own DFU for openra1n. Detach alone leaves VBoxUSB stub bound —
+        // openra1n then ACCESS_VIOLATIONs after YOLO. Unbind + kill leftover bridges.
+        Report(JailbreakStage.DetachingUsbipd, "Handing DFU back to Windows for openra1n...", 22);
+        UsbipdService.KillLeftoverUsbBridges();
+        if (_usbipdService.IsAvailable)
+        {
+            var release = _usbipdService.ReleaseAppleToHost();
+            if (!string.IsNullOrWhiteSpace(release.Message))
+            {
+                ForwardLog(this, new LogLine
+                {
+                    Source = "usbipd",
+                    Message = release.Message.Trim(),
+                    IsError = !release.Succeeded,
+                });
+            }
+
+            if (!release.Succeeded)
+            {
+                Fail(release.Message);
+                return false;
+            }
+        }
+
+        // Re-enumeration after unbind; stub must leave before libusbK/openra1n.
+        await Task.Delay(2500, cancellationToken).ConfigureAwait(false);
+
+        // Step 1: Install libusbK FIRST (no watchdog running — avoids two wdi-simple
+        // instances clashing, which causes the orchestrator to give up while the
+        // watchdog succeeds 1s later).
+        Report(JailbreakStage.EnsuringDfuDriver, "Ensuring DFU libusbK driver...", 25);
+        var dfuReady = await EnsureModeDriverAsync(
+            DeviceMode.Dfu,
+            0x1227,
+            cancellationToken).ConfigureAwait(false);
+
+        if (!dfuReady)
+        {
+            Fail(
+                "DFU libusbK driver is not ready (must not be VBoxUSB/usbipd stub). " +
+                "In Zadig: Apple DFU -> libusbK -> Replace Driver, wait for SUCCESS.");
+            return false;
+        }
+
+        // Final host-driver gate before openra1n (reject VBoxUSB even if prior check raced).
+        _monitor.PollNow();
+        var dfuDevice = _monitor.ScanDevices()
+            .FirstOrDefault(d => d.IsPresent && d.ProductId == 0x1227 && d.Mode is not DeviceMode.Busy);
+        var dfuService = dfuDevice is null ? null : DriverInstaller.DetectService(dfuDevice);
+        if (dfuDevice is null)
+        {
+            Fail("DFU disappeared after driver setup. Re-enter DFU and retry.");
+            return false;
+        }
+
+        if (DriverInstaller.IsUsbipdStubService(dfuService) ||
+            !DriverInstaller.IsLibusbKService(dfuService))
+        {
+            Fail(
+                $"Refusing openra1n: DFU service is '{dfuService ?? "unknown"}' " +
+                "(need libusbK, not VBoxUSB/usbipd).");
+            return false;
+        }
+
+        ForwardLog(this, new LogLine
+        {
+            Source = "orchestrator",
+            Message = $"DFU host driver OK: {dfuService} (mode={dfuDevice.Mode})",
+        });
+
+        // Step 2: Start the watchdog for post-openra1n / Pongo flips only.
+        // During checkm8, openra1n holds USB handles across YOLO re-enumeration;
+        // mid-flight wdi-simple under that process causes ACCESS_VIOLATION
+        // (confirmed in user logs: YoloDfu→WINUSB → Re-applying libusbK → AV ~2s later).
+        using var driverWatch = new LibusbKWatchdog(_monitor, _settings)
+        {
+            ProtectCheckm8Stage = true,
+        };
+        driverWatch.LogReceived += ForwardLog;
+        driverWatch.Start();
+        try
+        {
+            Report(JailbreakStage.RunningOpenRa1n, "Running openra1n until PongoOS...", 40);
+
+            // Soft-pause as well so even clean-DFU flips aren't "fixed" mid-run.
+            driverWatch.IsPaused = true;
+            ForwardLog(this, new LogLine
+            {
+                Source = "orchestrator",
+                Message =
+                    "libusbK watchdog paused during openra1n. Two-phase: checkm8 → stop on stable YOLO → " +
+                    "libusbK rebind → openra1n --upload-only (Pongo).",
+            });
+
+            var pongoReached = await _openRa1nService.RunUntilPongoAsync(toolchain, cancellationToken)
+                .ConfigureAwait(false);
+
+            // Stop host-driver fighting BEFORE the WSL payload phase. Pongo must stay
+            // attachable via usbipd (VBoxUSB/Shared is OK). Forcing libusbK on 05AC:4141
+            // costs ~30-60s and delays palera1n "Waiting for devices".
+            driverWatch.IsPaused = true;
+            driverWatch.Stop();
+
+            if (!pongoReached)
+            {
+                Fail(
+                    "PongoOS USB (05AC:4141) not seen in time after openra1n. " +
+                    "If Device tab already shows PongoOS, just Start Jailbreak again — it will skip openra1n. " +
+                    "If openra1n ACCESS_VIOLATIONed, force-reboot to clean DFU (no YOLO) and retry.");
+                return false;
+            }
+
+            Report(
+                JailbreakStage.EnsuringPongoDriver,
+                "PongoOS present — skipping host libusbK (WSL/usbipd will own the device)...",
+                60);
+            ForwardLog(this, new LogLine
+            {
+                Source = "orchestrator",
+                Message =
+                    "PongoOS (05AC:4141) ready for WSL handoff. " +
+                    "Not installing host libusbK on Pongo — palera1n talks over usbipd.",
+            });
+
+            return true;
+        }
+        finally
+        {
+            driverWatch.IsPaused = false;
+            driverWatch.LogReceived -= ForwardLog;
+            driverWatch.Stop();
         }
     }
 
@@ -895,6 +1068,44 @@ public sealed class JailbreakOrchestrator : IDisposable
             new[] { "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", script },
             workingDirectory: toolchainRoot,
             cancellationToken: cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Best-effort cleanup for cancellation, rejected prompts, failed Pongo
+    /// handoffs, and successful completion. Elevated bridge processes are
+    /// separate from the launcher process tree, so they must be stopped
+    /// explicitly before usbipd is detached/unbound.
+    /// </summary>
+    private void CleanupUsbHandoff()
+    {
+        try
+        {
+            UsbipdService.KillLeftoverUsbBridges();
+            if (!_usbipdService.IsAvailable)
+            {
+                return;
+            }
+
+            var release = _usbipdService.ReleaseAppleToHost();
+            if (!release.Succeeded)
+            {
+                ForwardLog(this, new LogLine
+                {
+                    Source = "usbipd",
+                    Message = $"USB cleanup warning: {release.Message}",
+                    IsError = true,
+                });
+            }
+        }
+        catch (Exception ex)
+        {
+            ForwardLog(this, new LogLine
+            {
+                Source = "usbipd",
+                Message = $"USB cleanup warning: {ex.Message}",
+                IsError = true,
+            });
+        }
     }
 
     private void Report(JailbreakStage stage, string message, int percent)

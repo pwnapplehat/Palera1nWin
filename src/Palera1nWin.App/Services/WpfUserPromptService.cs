@@ -4,27 +4,67 @@ namespace Palera1nWin.App.Services;
 
 public sealed class WpfUserPromptService : IUserPromptService
 {
-    public Task<bool> ConfirmAsync(UserPromptRequest request, CancellationToken cancellationToken = default)
+    public async Task<bool> ConfirmAsync(
+        UserPromptRequest request,
+        CancellationToken cancellationToken = default)
     {
         var app = System.Windows.Application.Current;
         if (app is null)
         {
-            return Task.FromResult(false);
+            return false;
         }
 
-        return app.Dispatcher.InvokeAsync(() =>
+        if (app.Dispatcher.CheckAccess())
         {
-            cancellationToken.ThrowIfCancellationRequested();
+            return await ShowDialogAsync(app.MainWindow, request, cancellationToken);
+        }
 
-            var result = System.Windows.MessageBox.Show(
-                owner: app.MainWindow,
-                messageBoxText: request.Message,
-                caption: request.Title,
-                button: System.Windows.MessageBoxButton.OKCancel,
-                icon: System.Windows.MessageBoxImage.Information,
-                defaultResult: System.Windows.MessageBoxResult.OK);
+        return await app.Dispatcher.InvokeAsync(
+                () => ShowDialogAsync(app.MainWindow, request, cancellationToken),
+                System.Windows.Threading.DispatcherPriority.Normal,
+                cancellationToken)
+            .Task.Unwrap()
+            .ConfigureAwait(false);
+    }
 
-            return result == System.Windows.MessageBoxResult.OK;
-        }, System.Windows.Threading.DispatcherPriority.Normal, cancellationToken).Task;
+    private static async Task<bool> ShowDialogAsync(
+        System.Windows.Window? owner,
+        UserPromptRequest request,
+        CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+
+        var dialog = new Wpf.Ui.Controls.MessageBox
+        {
+            Owner = owner,
+            Title = request.Title,
+            Content = request.Message,
+            ShowTitle = true,
+        };
+
+        if (request.IsDestructive)
+        {
+            // Put Cancel on the primary/default path. The destructive action is
+            // deliberately secondary and receives Danger styling.
+            dialog.PrimaryButtonText = request.CancelText;
+            dialog.PrimaryButtonAppearance = Wpf.Ui.Controls.ControlAppearance.Secondary;
+            dialog.SecondaryButtonText = request.ConfirmText;
+            dialog.SecondaryButtonAppearance = Wpf.Ui.Controls.ControlAppearance.Danger;
+
+            var result = await dialog.ShowDialogAsync(
+                showAsDialog: true,
+                cancellationToken: cancellationToken);
+            return result == Wpf.Ui.Controls.MessageBoxResult.Secondary;
+        }
+
+        dialog.PrimaryButtonText = request.ConfirmText;
+        dialog.PrimaryButtonAppearance = Wpf.Ui.Controls.ControlAppearance.Primary;
+        dialog.CloseButtonText = request.CancelText;
+        dialog.CloseButtonAppearance = Wpf.Ui.Controls.ControlAppearance.Secondary;
+
+        var confirmation = await dialog.ShowDialogAsync(
+            showAsDialog: true,
+            cancellationToken: cancellationToken);
+        return confirmation == Wpf.Ui.Controls.MessageBoxResult.Primary;
     }
 }

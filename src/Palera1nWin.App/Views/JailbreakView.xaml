@@ -123,6 +123,18 @@
         </StackPanel>
       </ui:Card>
 
+      <TextBlock Text="DANGER ZONE" Style="{StaticResource Text.Section}" Margin="0,22,0,10"/>
+      <ui:Card VerticalAlignment="Stretch">
+        <StackPanel>
+          <TextBlock Text="Revert jailbreak" Style="{StaticResource Text.Body}" FontWeight="SemiBold"/>
+          <TextBlock Style="{StaticResource Text.Caption}" Margin="0,4,0,14"
+                     Text="Runs palera1n --force-revert for the mode selected above. Removes the jailbreak environment while keeping user data. Both rootless and rootful revert require DFU; stale icons may remain until reboot."/>
+          <ui:Button Content="Revert Jailbreak" Appearance="Danger" Padding="24,10"
+                     HorizontalAlignment="Left"
+                     Command="{Binding RevertJailbreakCommand}"/>
+        </StackPanel>
+      </ui:Card>
+
       <TextBlock Text="CHECKLIST" Style="{StaticResource Text.Section}" Margin="0,22,0,10"/>
       <ui:Card VerticalAlignment="Stretch">
         <StackPanel>

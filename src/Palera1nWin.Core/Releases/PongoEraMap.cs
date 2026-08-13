@@ -38,6 +38,7 @@ public static class PongoEraMap
             ["v2.3"] = "2.6.3",
             ["v2.4"] = "2.6.3",
             ["v3.0.0-beta.1"] = "2.6.3",
+            ["v3.0.0-beta.2"] = "2.6.3",
         };
 
     private static readonly object Gate = new();

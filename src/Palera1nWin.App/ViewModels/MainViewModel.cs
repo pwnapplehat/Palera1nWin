@@ -132,6 +132,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
     public void Dispose()
     {
         Jailbreak.IsRunningChanged -= OnJailbreakRunningChanged;
+        Jailbreak.Dispose();
         _driverWatchdog.Dispose();
         Versions.Dispose();
         _logService.Dispose();

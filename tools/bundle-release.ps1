@@ -76,7 +76,6 @@ $files = @(
     @("dist\native\libusb-1.0.dll",            "dist\native\libusb-1.0.dll"),
     @("dist\palera1n-linux-x86_64",            "dist\palera1n-linux-x86_64"),
     @("palera1n.cmd",                          "palera1n.cmd"),
-    @("windows\palera1n.ps1",                  "windows\palera1n.ps1"),
     @("windows\lib.ps1",                        "windows\lib.ps1"),
     @("windows\usb-bridge.ps1",                "windows\usb-bridge.ps1"),
     @("windows\pwn-native.ps1",                 "windows\pwn-native.ps1"),
@@ -86,11 +85,42 @@ $files = @(
     @("build\runtime\pln-run.sh",               "build\runtime\pln-run.sh")
 )
 
+# Every machine-local external input is pinned by SHA256. This prevents an
+# uncommitted toolchain change (or replaced binary) from silently entering a
+# published archive.
+$manifestPath = Join-Path $repoRoot "vendor\palera1n-windows\toolchain-manifest.sha256"
+if (-not (Test-Path $manifestPath)) {
+    throw "Pinned toolchain manifest missing: $manifestPath"
+}
+$expectedHashes = @{}
+foreach ($line in Get-Content $manifestPath) {
+    $trimmed = $line.Trim()
+    if (-not $trimmed -or $trimmed.StartsWith('#')) {
+        continue
+    }
+    if ($trimmed -notmatch '^([0-9a-fA-F]{64})\s{2}(.+)$') {
+        throw "Invalid toolchain manifest line: $line"
+    }
+    $expectedHashes[$Matches[2].Replace('\', '/')] = $Matches[1].ToUpperInvariant()
+}
+if ($expectedHashes.Count -ne $files.Count) {
+    throw "Toolchain manifest has $($expectedHashes.Count) entries; expected $($files.Count)."
+}
+
 $missing = @()
 foreach ($f in $files) {
     $s = Join-Path $ToolchainSource $f[0]
     $d = Join-Path $tcDst $f[1]
     if (Test-Path $s) {
+        $key = $f[0].Replace('\', '/')
+        $expectedHash = $expectedHashes[$key]
+        if ([string]::IsNullOrWhiteSpace($expectedHash)) {
+            throw "Toolchain manifest has no hash for $key."
+        }
+        $actualHash = (Get-FileHash $s -Algorithm SHA256).Hash
+        if (-not $actualHash.Equals($expectedHash, [StringComparison]::OrdinalIgnoreCase)) {
+            throw "Toolchain hash mismatch for $key. Expected $expectedHash; got $actualHash."
+        }
         Copy-Item -Path $s -Destination $d -Force
     } else {
         $missing += $f[0]
@@ -102,16 +132,42 @@ if ($missing.Count -gt 0) {
     throw "Toolchain incomplete. Build/assemble the missing files in $ToolchainSource first."
 }
 
+# The release-critical launcher is versioned in this repository so a release
+# cannot silently pick up an uncommitted machine-local copy. Other binary/tool
+# dependencies still come from ToolchainSource after manifest verification;
+# this tracked launcher is the authoritative release input and is overlaid last.
+$trackedLauncher = Join-Path $repoRoot "vendor\palera1n-windows\windows\palera1n.ps1"
+if (-not (Test-Path $trackedLauncher)) {
+    throw "Tracked launcher snapshot missing: $trackedLauncher"
+}
+$stagedLauncher = Join-Path $tcDst "windows\palera1n.ps1"
+$launcherText = [IO.File]::ReadAllText($trackedLauncher)
+$launcherText = $launcherText.Replace("`r`n", "`n").Replace("`r", "`n")
+[IO.File]::WriteAllText($stagedLauncher, $launcherText, (New-Object Text.UTF8Encoding $false))
+
 # ---- 3. verify the staged toolchain matches Paths.ValidateToolchain --------
 $required = @(
     "dist\openra1n-win\openra1n.exe",
     "palera1n.cmd",
-    "build\fake-checkra1n.sh"
+    "build\fake-checkra1n.sh",
+    "windows\palera1n.ps1"
 )
 foreach ($r in $required) {
     if (-not (Test-Path (Join-Path $tcDst $r))) {
         throw "Validation failed: $r missing from staged toolchain."
     }
+}
+
+$launcherErrors = $null
+$null = [System.Management.Automation.Language.Parser]::ParseFile(
+    $stagedLauncher,
+    [ref]$null,
+    [ref]$launcherErrors)
+if ($launcherErrors -and $launcherErrors.Count -gt 0) {
+    $details = ($launcherErrors | ForEach-Object {
+        "$($_.Message) (line $($_.Extent.StartLineNumber))"
+    }) -join "; "
+    throw "Tracked launcher syntax validation failed: $details"
 }
 
 $totalMB = [math]::Round((Get-ChildItem $tcDst -Recurse -File | Measure-Object -Property Length -Sum).Sum / 1MB, 2)

@@ -1,6 +1,7 @@
 using System.Collections.ObjectModel;
 using Palera1nWin.App.Mvvm;
 using Palera1nWin.App.Services;
+using Palera1nWin.Core.Interaction;
 using Palera1nWin.Core.Models;
 using Palera1nWin.Core.Orchestration;
 using Palera1nWin.Core.Settings;
@@ -8,7 +9,7 @@ using Palera1nWin.Core.Usb;
 
 namespace Palera1nWin.App.ViewModels;
 
-public sealed class JailbreakViewModel : ObservableObject
+public sealed class JailbreakViewModel : ObservableObject, IDisposable
 {
     private readonly AppSettings _settings;
     private readonly AppleUsbMonitor _monitor;
@@ -44,16 +45,19 @@ public sealed class JailbreakViewModel : ObservableObject
 
         StartJailbreakCommand = new AsyncRelayCommand(StartJailbreakAsync, () => !IsRunning);
         CancelJailbreakCommand = new RelayCommand(CancelJailbreak, () => IsRunning);
+        RevertJailbreakCommand = new AsyncRelayCommand(RevertJailbreakAsync, () => !IsRunning);
 
         _monitor.DeviceChanged += OnDeviceChanged;
         UpdateDeviceBadge(_monitor.CurrentDevice);
         RefreshLogPreview();
-        _logService.LineAdded += (_, _) => RefreshLogPreview();
+        _logService.LineAdded += OnLogLineAdded;
     }
 
     public AsyncRelayCommand StartJailbreakCommand { get; }
 
     public RelayCommand CancelJailbreakCommand { get; }
+
+    public AsyncRelayCommand RevertJailbreakCommand { get; }
 
     public IReadOnlyList<string> JailbreakModes { get; } = ["rootless", "rootful"];
 
@@ -117,6 +121,7 @@ public sealed class JailbreakViewModel : ObservableObject
             {
                 StartJailbreakCommand.RaiseCanExecuteChanged();
                 CancelJailbreakCommand.RaiseCanExecuteChanged();
+                RevertJailbreakCommand.RaiseCanExecuteChanged();
                 OnPropertyChanged(nameof(CanStartJailbreak));
                 IsRunningChanged?.Invoke(this, value);
             }
@@ -201,26 +206,30 @@ public sealed class JailbreakViewModel : ObservableObject
             using var orchestrator = new JailbreakOrchestrator(_settings, new WpfUserPromptService());
             orchestrator.LogReceived += OnOrchestratorLog;
             orchestrator.ProgressChanged += OnOrchestratorProgress;
-
-            var stage = await orchestrator.RunAsync(_runCts.Token).ConfigureAwait(true);
-
-            orchestrator.LogReceived -= OnOrchestratorLog;
-            orchestrator.ProgressChanged -= OnOrchestratorProgress;
-
-            switch (stage)
+            try
             {
-                case JailbreakStage.Completed:
-                    ProgressText = "Jailbreak completed successfully.";
-                    _setStatus("Jailbreak completed.");
-                    break;
-                case JailbreakStage.Cancelled:
-                    ProgressText = "Jailbreak cancelled.";
-                    _setStatus("Jailbreak cancelled.");
-                    break;
-                default:
-                    ProgressText = "Jailbreak failed. See Logs for details.";
-                    _setStatus("Jailbreak failed.");
-                    break;
+                var stage = await orchestrator.RunAsync(_runCts.Token).ConfigureAwait(true);
+
+                switch (stage)
+                {
+                    case JailbreakStage.Completed:
+                        ProgressText = "Jailbreak completed successfully.";
+                        _setStatus("Jailbreak completed.");
+                        break;
+                    case JailbreakStage.Cancelled:
+                        ProgressText = "Jailbreak cancelled.";
+                        _setStatus("Jailbreak cancelled.");
+                        break;
+                    default:
+                        ProgressText = "Jailbreak failed. See Logs for details.";
+                        _setStatus("Jailbreak failed.");
+                        break;
+                }
+            }
+            finally
+            {
+                orchestrator.LogReceived -= OnOrchestratorLog;
+                orchestrator.ProgressChanged -= OnOrchestratorProgress;
             }
         }
         catch (OperationCanceledException)
@@ -250,6 +259,95 @@ public sealed class JailbreakViewModel : ObservableObject
         ProgressText = "Cancelling...";
     }
 
+    private async Task RevertJailbreakAsync()
+    {
+        var rootless = string.Equals(_settings.JailbreakMode, "rootless", StringComparison.OrdinalIgnoreCase);
+        var promptService = new WpfUserPromptService();
+
+        var confirmed = await promptService.ConfirmAsync(
+            new UserPromptRequest
+            {
+                Title = "Revert jailbreak?",
+                Message =
+                    $"This runs palera1n --force-revert {(rootless ? "-l" : "-f")} on your device.\n\n" +
+                    "It removes the selected jailbreak environment while keeping your user data. " +
+                    "Stale jailbreak icons can remain until the device is rebooted or its icon cache refreshes.\n\n" +
+                    "This needs DFU: the app enters recovery, guides DFU, runs openra1n on Windows, then hands " +
+                    "PongoOS to palera1n. Follow the on-screen prompt when it appears." +
+                    "\n\nContinue?",
+                ConfirmText = "Revert Jailbreak",
+                CancelText = "Cancel",
+                IsDestructive = true,
+            },
+            CancellationToken.None).ConfigureAwait(true);
+
+        if (!confirmed)
+        {
+            return;
+        }
+
+        _settings.Clamp();
+        _settings.Save();
+
+        _runCts = new CancellationTokenSource();
+        IsRunning = true;
+        Progress = 0;
+        ProgressText = "Starting jailbreak revert...";
+        ProgressHint = string.Empty;
+        _setStatus("Reverting jailbreak...");
+
+        try
+        {
+            using var orchestrator = new JailbreakOrchestrator(_settings, promptService);
+            orchestrator.LogReceived += OnOrchestratorLog;
+            orchestrator.ProgressChanged += OnOrchestratorProgress;
+            try
+            {
+                var stage = await orchestrator.RunForceRevertAsync(rootless, _runCts.Token).ConfigureAwait(true);
+
+                switch (stage)
+                {
+                    case JailbreakStage.Completed:
+                        ProgressText = "Jailbreak revert completed. Reboot if stale icons remain.";
+                        _setStatus("Jailbreak reverted.");
+                        break;
+                    case JailbreakStage.Cancelled:
+                        ProgressText = "Revert cancelled.";
+                        _setStatus("Revert cancelled.");
+                        break;
+                    default:
+                        ProgressText = "Revert failed. See Logs for details.";
+                        _setStatus("Revert failed.");
+                        break;
+                }
+            }
+            finally
+            {
+                orchestrator.LogReceived -= OnOrchestratorLog;
+                orchestrator.ProgressChanged -= OnOrchestratorProgress;
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            ProgressText = "Revert cancelled.";
+            _setStatus("Revert cancelled.");
+        }
+        catch (Exception ex)
+        {
+            _logService.Append("jailbreak", ex.Message, isError: true);
+            ProgressText = $"Revert error: {ex.Message}";
+            _setStatus("Revert error.");
+        }
+        finally
+        {
+            IsRunning = false;
+            ProgressHint = string.Empty;
+            _runCts?.Dispose();
+            _runCts = null;
+            RefreshLogPreview();
+        }
+    }
+
     private void OnOrchestratorLog(object? sender, LogLine line)
     {
         System.Windows.Application.Current?.Dispatcher.Invoke(() => _logService.Append(line));
@@ -274,6 +372,11 @@ public sealed class JailbreakViewModel : ObservableObject
         System.Windows.Application.Current?.Dispatcher.Invoke(() => UpdateDeviceBadge(device));
     }
 
+    private void OnLogLineAdded(object? sender, LogLine line)
+    {
+        System.Windows.Application.Current?.Dispatcher.Invoke(RefreshLogPreview);
+    }
+
     private void UpdateDeviceBadge(AppleUsbDevice device)
     {
         DeviceModeLabel = DeviceModeFormatting.GetLabel(device.Mode);
@@ -287,5 +390,14 @@ public sealed class JailbreakViewModel : ObservableObject
         LogPreview = recent.Count == 0
             ? "Log output will appear here during jailbreak."
             : string.Join(Environment.NewLine, recent);
+    }
+
+    public void Dispose()
+    {
+        _monitor.DeviceChanged -= OnDeviceChanged;
+        _logService.LineAdded -= OnLogLineAdded;
+        _runCts?.Cancel();
+        _runCts?.Dispose();
+        _runCts = null;
     }
 }

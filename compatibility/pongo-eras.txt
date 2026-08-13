@@ -14,7 +14,7 @@
 #   - Bundled openra1n's embedded PongoOS changes (new mismatch baseline), or
 #   - palera1n's CLI/packaging breaks the hybrid flow (e.g. v3 --cli / no -D).
 #
-# Verified empirically through 2026-08-02.
+# Verified empirically through 2026-08-13.
 
 v2.0.0-beta.4=2.6.1
 v2.0.0-beta.5=2.6.1
@@ -34,3 +34,4 @@ v2.2.1=2.6.3
 v2.3=2.6.3
 v2.4=2.6.3
 v3.0.0-beta.1=2.6.3
+v3.0.0-beta.2=2.6.3

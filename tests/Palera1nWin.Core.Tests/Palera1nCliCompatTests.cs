@@ -12,6 +12,7 @@ public sealed class Palera1nCliCompatTests
     [InlineData("v2.4", Palera1nCliGeneration.LegacyV2)]
     [InlineData("v2.3", Palera1nCliGeneration.LegacyV2)]
     [InlineData("v3.0.0-beta.1", Palera1nCliGeneration.V3)]
+    [InlineData("v3.0.0-beta.2", Palera1nCliGeneration.V3)]
     [InlineData("3.0.0", Palera1nCliGeneration.V3)]
     [InlineData("v3.1.0", Palera1nCliGeneration.V3)]
     [InlineData(null, Palera1nCliGeneration.LegacyV2)]
@@ -91,6 +92,33 @@ public sealed class Palera1nCliCompatTests
         var options = new JailbreakOptions { Rootless = false, DebugLogging = false, VerboseBoot = false };
         var args = Palera1nCliCompat.BuildJailbreakArguments(options, Palera1nCliGeneration.V3);
         Assert.Equal(new[] { "--cli", "-f" }, args);
+    }
+
+    [Fact]
+    public void BuildForceRevertArguments_LegacyV2_Rootless_RequiresDashL()
+    {
+        // The installed v2.3 CLI rejects a bare --force-revert with
+        // "Please specify rootful (-f) or rootless (-l)" (confirmed at runtime),
+        // contradicting the upstream docs page — the mode flag must always be sent.
+        var args = Palera1nCliCompat.BuildForceRevertArguments(rootless: true, Palera1nCliGeneration.LegacyV2);
+        Assert.Equal(new[] { "-l", "--force-revert" }, args);
+    }
+
+    [Fact]
+    public void BuildForceRevertArguments_LegacyV2_Rootful_UsesDashF()
+    {
+        var args = Palera1nCliCompat.BuildForceRevertArguments(rootless: false, Palera1nCliGeneration.LegacyV2);
+        Assert.Equal(new[] { "-f", "--force-revert" }, args);
+    }
+
+    [Fact]
+    public void BuildForceRevertArguments_V3_AddsCli()
+    {
+        var rootless = Palera1nCliCompat.BuildForceRevertArguments(rootless: true, Palera1nCliGeneration.V3);
+        Assert.Equal(new[] { "--cli", "-l", "--force-revert" }, rootless);
+
+        var rootful = Palera1nCliCompat.BuildForceRevertArguments(rootless: false, Palera1nCliGeneration.V3);
+        Assert.Equal(new[] { "--cli", "-f", "--force-revert" }, rootful);
     }
 }
 

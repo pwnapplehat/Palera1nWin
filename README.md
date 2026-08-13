@@ -10,6 +10,7 @@ Production-grade **Windows GUI** for [palera1n](https://github.com/palera1n/pale
 
 - Fluent dark UI (WPF-UI 4.3, Acrylic backdrop, teal accent)
 - One-click jailbreak orchestrator: DFU helper → libusbK → two-phase openra1n (checkm8 → YOLO → libusbK → `--upload-only` Pongo 2.6.3) → WSL palera1n payloads
+- **One-click Revert Jailbreak** — mode-aware rootless/rootful `--force-revert` using the same native openra1n pipeline; keeps user data and blocks the unreliable stock-checkra1n-over-WSL fallback
 - Hardened Windows `openra1n` (see `vendor/openra1n-win/`): no claim during checkm8, `TRIGGER_HANDOFF` park after trigger, `--upload-only`, CPID/YOLO serial fixes
 - Device live monitor (Normal / Recovery / DFU / YOLO / Pongo)
 - Driver assist for DFU `05AC:1227` (libusbK before/after checkm8). Watchdog is **paused** during openra1n and **does not** force libusbK onto Pongo `05AC:4141` (usbipd/WSL owns that handoff)
@@ -76,6 +77,14 @@ The release zip is self-contained: the `Palera1nWin.exe` and a `toolchain\` fold
 4. The app handles the rest: installs `libusbK`, runs `openra1n` (checkm8 + PongoOS upload), bridges the device to WSL, and runs `palera1n` payloads.
 5. When you see **"Jailbreak flow completed"**, your device will respring with the jailbreak active.
 
+### 5. Remove the jailbreak
+
+1. In the **Jailbreak** tab, select the same rootless/rootful mode used for the jailbreak.
+2. Scroll to **Danger Zone** and click **Revert Jailbreak**.
+3. Confirm the warning and follow the recovery/DFU prompt. Both modes require DFU.
+4. The app boots PongoOS with native Windows `openra1n`, then runs mode-aware `palera1n --force-revert`.
+5. User data is kept. Reboot once if deleted jailbreak apps remain temporarily in the icon cache.
+
 ---
 
 ## How it works
@@ -135,6 +144,8 @@ UsbDk conflicts with `usbipd-win`. Uninstall it:
 ### "Waiting for devices" hangs (Shared but not Attached)
 Caused by UsbDk or stale `usbipd` state. The app kills leftover bridges and uses `bind --force`, but if it persists:
 - Close the app, run `usbipd list` in admin PowerShell, then `usbipd unbind --all` and retry.
+
+For PongoOS (`05AC:4141`), current builds start palera1n immediately while usbipd attaches instead of waiting on a visibility preflight. This prevents the short-lived Pongo session from timing out before WSL claims it.
 
 ### Driver keeps flipping back to WinUSB
 Windows may race the driver assignment. The global watchdog re-applies `libusbK` automatically. If it keeps failing:

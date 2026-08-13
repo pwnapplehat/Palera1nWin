@@ -9,6 +9,12 @@ public sealed class UserPromptRequest
     public string ConfirmText { get; init; } = "OK";
 
     public string CancelText { get; init; } = "Cancel";
+
+    /// <summary>
+    /// Marks a destructive action. UI implementations must style the confirm
+    /// action as dangerous and make cancellation the primary/default choice.
+    /// </summary>
+    public bool IsDestructive { get; init; }
 }
 
 /// <summary>

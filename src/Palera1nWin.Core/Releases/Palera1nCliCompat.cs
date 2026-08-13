@@ -123,6 +123,33 @@ public static partial class Palera1nCliCompat
         return args;
     }
 
+    /// <summary>
+    /// Builds the palera1n argv for <c>--force-revert</c> (uninstall jailbreak,
+    /// keep user data). Upstream docs show rootless revert as bare
+    /// <c>palera1n --force-revert</c>, but the actual v2.3 CLI rejects that with
+    /// "Please specify rootful (-f) or rootless (-l)" (confirmed at runtime) — so
+    /// the mode flag is always required, same as a normal jailbreak invocation.
+    /// Both modes require the same recovery→DFU/Pongo dance as a normal
+    /// jailbreak before palera1n performs cleanup.
+    /// </summary>
+    public static IReadOnlyList<string> BuildForceRevertArguments(
+        bool rootless,
+        Palera1nCliGeneration generation)
+    {
+        var args = new List<string>(3);
+
+        if (generation == Palera1nCliGeneration.V3)
+        {
+            // Linux v3 defaults to TUI; without this the non-interactive WSL path hangs.
+            args.Add("--cli");
+        }
+
+        args.Add(rootless ? "-l" : "-f");
+        args.Add("--force-revert");
+
+        return args;
+    }
+
     [GeneratedRegex(@"\b([0-9]+)\.[0-9]", RegexOptions.CultureInvariant)]
     private static partial Regex VersionNumberRegex();
 }

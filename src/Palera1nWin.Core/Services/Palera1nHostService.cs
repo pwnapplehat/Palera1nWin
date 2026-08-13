@@ -1,9 +1,20 @@
 using Palera1nWin.Core.Interaction;
 using Palera1nWin.Core.Models;
+using Palera1nWin.Core.Releases;
 using Palera1nWin.Core.Settings;
 using Palera1nWin.Core.Util;
 
 namespace Palera1nWin.Core.Services;
+
+/// <summary>
+/// Result of a jailbreak or force-revert payload run.
+/// <see cref="PongoHandoffLost"/> is set when palera1n falls back to its DFU
+/// prompt or never claims Pongo within the bounded acquisition window.
+/// </summary>
+public readonly record struct Palera1nPayloadRunResult(int ExitCode, bool PongoHandoffLost)
+{
+    public bool Succeeded => ExitCode == 0 && !PongoHandoffLost;
+}
 
 public sealed class Palera1nHostService
 {
@@ -22,11 +33,17 @@ public sealed class Palera1nHostService
 
     public event EventHandler<LogLine>? LogReceived;
 
-    public Task<int> RunPalera1nAsync(
+    public Task<Palera1nPayloadRunResult> RunPalera1nAsync(
         string toolchainRoot,
         JailbreakOptions options,
         CancellationToken cancellationToken = default)
-        => RunWithArgsAsync(toolchainRoot, BuildArguments(options).ToArray(), enableDfuPrompt: false, cancellationToken);
+    {
+        var args = BuildArguments(options).ToList();
+        // Keep the signal-file wrapper active only as a detector. If Pongo is
+        // lost, the prompt handler rejects palera1n's stock-checkra1n fallback.
+        args.Add("--gui-dfu-prompt");
+        return RunPongoPayloadAsync(toolchainRoot, args.ToArray(), cancellationToken);
+    }
 
     public Task<int> RunDfuHelperAsync(
         string toolchainRoot,
@@ -46,11 +63,122 @@ public sealed class Palera1nHostService
         return RunWithArgsAsync(toolchainRoot, args.ToArray(), enableDfuPrompt: true, cancellationToken);
     }
 
+    /// <summary>
+    /// Runs <c>palera1n --force-revert</c> (uninstall jailbreak, keep user data).
+    /// Called AFTER the caller has already driven the device to a live PongoOS
+    /// via native Windows openra1n (<see cref="Orchestration.JailbreakOrchestrator"/>).
+    /// With PongoOS already up, palera1n normally skips its own checkm8/DFU
+    /// stage entirely (same as a normal jailbreak invocation).
+    ///
+    /// If Pongo disappears before WSL claims it, palera1n falls back to its DFU
+    /// prompt. The launcher wrapper is kept active to detect that condition, but
+    /// this service rejects the prompt instead of allowing stock checkra1n to run
+    /// over usbipd (a path proven to fail its USB timing race on Windows). The
+    /// orchestrator uses the typed result to retry native openra1n.
+    /// </summary>
+    public Task<Palera1nPayloadRunResult> RunForceRevertAsync(
+        string toolchainRoot,
+        bool rootless,
+        Palera1nCliGeneration generation,
+        string? wslDistro,
+        CancellationToken cancellationToken = default)
+    {
+        var args = new List<string>(Palera1nCliCompat.BuildForceRevertArguments(rootless, generation))
+        {
+            "--gui-dfu-prompt",
+        };
+
+        if (!string.IsNullOrWhiteSpace(wslDistro))
+        {
+            args.Add("--distro");
+            args.Add(wslDistro);
+        }
+
+        // Launcher-only: skip usbipd "Continue? [y/N]" after user already confirmed revert.
+        args.Add("--yes");
+
+        return RunPongoPayloadAsync(toolchainRoot, args.ToArray(), cancellationToken);
+    }
+
+    /// <summary>
+    /// Runs a palera1n operation that expects the caller to have already booted
+    /// PongoOS. Pongo acquisition is bounded and generation-independent: v2
+    /// fallback prompts are rejected immediately, while v3's silent
+    /// "Waiting for devices" loop is stopped after 45 seconds.
+    /// </summary>
+    private async Task<Palera1nPayloadRunResult> RunPongoPayloadAsync(
+        string toolchainRoot,
+        string[] args,
+        CancellationToken cancellationToken)
+    {
+        var pongoHandoffLost = false;
+        var pongoClaimed = 0;
+
+        Task<bool> RejectUnexpectedDfuPromptAsync(
+            string matchedLine,
+            string promptKey,
+            CancellationToken promptCancellationToken)
+        {
+            pongoHandoffLost = true;
+            Emit(
+                "orchestrator",
+                "PongoOS handoff was lost before WSL claimed it — stopping the stock checkra1n fallback.",
+                isError: true);
+            return Task.FromResult(false);
+        }
+
+        void ObservePayloadOutput(string line)
+        {
+            if (line.Contains("Found PongoOS USB Device", StringComparison.OrdinalIgnoreCase) ||
+                line.Contains("PongoOS USB Device connected", StringComparison.OrdinalIgnoreCase))
+            {
+                Interlocked.Exchange(ref pongoClaimed, 1);
+            }
+        }
+
+        using var handoffCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        handoffCts.CancelAfter(TimeSpan.FromSeconds(45));
+
+        int exitCode;
+        try
+        {
+            exitCode = await RunWithArgsAsync(
+                toolchainRoot,
+                args.ToArray(),
+                enableDfuPrompt: true,
+                handoffCts.Token,
+                RejectUnexpectedDfuPromptAsync,
+                line =>
+                {
+                    ObservePayloadOutput(line);
+                    if (Volatile.Read(ref pongoClaimed) == 1)
+                    {
+                        handoffCts.CancelAfter(Timeout.InfiniteTimeSpan);
+                    }
+                }).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (
+            !cancellationToken.IsCancellationRequested &&
+            Volatile.Read(ref pongoClaimed) == 0)
+        {
+            pongoHandoffLost = true;
+            Emit(
+                "orchestrator",
+                "PongoOS was not claimed by palera1n within 45 seconds — stopping the handoff and retrying natively.",
+                isError: true);
+            return new Palera1nPayloadRunResult(-1, PongoHandoffLost: true);
+        }
+
+        return new Palera1nPayloadRunResult(exitCode, pongoHandoffLost);
+    }
+
     private async Task<int> RunWithArgsAsync(
         string toolchainRoot,
         string[] args,
         bool enableDfuPrompt,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        ProcessPromptHandler? promptHandlerOverride = null,
+        Action<string>? outputObserver = null)
     {
         if (enableDfuPrompt)
         {
@@ -58,7 +186,9 @@ public sealed class Palera1nHostService
         }
 
         var interactivePrompts = enableDfuPrompt ? DfuInteractivePrompts : null;
-        ProcessPromptHandler? promptHandler = enableDfuPrompt ? HandleDfuReadyPromptAsync : null;
+        ProcessPromptHandler? promptHandler = enableDfuPrompt
+            ? promptHandlerOverride ?? HandleDfuReadyPromptAsync
+            : null;
 
         // Tell the launcher where the GUI writes the DFU-enter signal file.
         // palera1n.ps1 reads $env:PALERA1NWIN_RUNTIME (falls back to LocalAppData).
@@ -77,8 +207,16 @@ public sealed class Palera1nHostService
                 workingDirectory: toolchainRoot,
                 environment: env,
                 cancellationToken: cancellationToken,
-                onStdoutLine: line => Emit("palera1n", line),
-                onStderrLine: line => Emit("palera1n", line, isError: true),
+                onStdoutLine: line =>
+                {
+                    outputObserver?.Invoke(line);
+                    Emit("palera1n", line);
+                },
+                onStderrLine: line =>
+                {
+                    outputObserver?.Invoke(line);
+                    Emit("palera1n", line, isError: true);
+                },
                 interactivePrompts: interactivePrompts,
                 onInteractivePrompt: promptHandler,
                 replyText: string.Empty).ConfigureAwait(false);
@@ -105,8 +243,16 @@ public sealed class Palera1nHostService
                 workingDirectory: toolchainRoot,
                 environment: env,
                 cancellationToken: cancellationToken,
-                onStdoutLine: line => Emit("palera1n", line),
-                onStderrLine: line => Emit("palera1n", line, isError: true),
+                onStdoutLine: line =>
+                {
+                    outputObserver?.Invoke(line);
+                    Emit("palera1n", line);
+                },
+                onStderrLine: line =>
+                {
+                    outputObserver?.Invoke(line);
+                    Emit("palera1n", line, isError: true);
+                },
                 interactivePrompts: interactivePrompts,
                 onInteractivePrompt: promptHandler,
                 replyText: string.Empty).ConfigureAwait(false);

@@ -91,6 +91,7 @@ public sealed class PongoEraMapTests
         Assert.Empty(parsed.Errors);
         Assert.Equal("2.6.3", parsed.Eras["v2.4"]);
         Assert.Equal("2.6.3", parsed.Eras["v3.0.0-beta.1"]);
+        Assert.Equal("2.6.3", parsed.Eras["v3.0.0-beta.2"]);
     }
 
     [Fact]
